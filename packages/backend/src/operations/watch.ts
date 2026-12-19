@@ -1,16 +1,12 @@
-// The worker watchdog, run from the api process: the worker cannot report its own death.
+// The worker watchdog, run from the api process (the worker cannot report its own death). It keeps its
+// state in settings and sends its own alerts.
+import { randomUUID } from "node:crypto";
 import { sql } from "../db.ts";
-import { beijingStamp, formatAlert, formatRecovery, sendAlert, type Finding } from "../notify/feishu.ts";
-
-async function readSetting<T>(key: string): Promise<T | null> {
-  const [row] = await sql<{ value: T }[]>`SELECT value FROM settings WHERE key = ${key}`;
-  return row?.value ?? null;
-}
-
-async function writeSetting(key: string, value: unknown, by: string) {
-  await sql`INSERT INTO settings (key, value, updated_by) VALUES (${key}, ${sql.json(value as never)}, ${by})
-            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`;
-}
+import { formatAlert, formatRecovery, type Finding } from "../lib/alerts.ts";
+import { logError } from "../lib/log-error.ts";
+import { agentConfigured, wakeAgent, flushAgentEvents } from "../notify/agent.ts";
+import { sendAlert } from "../notify/feishu.ts";
+import { readHeartbeat } from "./heartbeat.ts";
 
 // The process manager restarts a crashed worker within seconds and a deploy restarts it on purpose;
 // half an hour without a heartbeat means those did not help.
@@ -22,40 +18,70 @@ const WORKER_DOWN: Finding = {
   title: "后台处理服务停了，网站不会出现新内容",
   impact: "新内容的采集、处理、推送和日报全部暂停，网站停在旧内容上",
   heals: "系统自动重启没有成功",
-  action: "转给 AI 立即处理",
+  action: "把这条发给 AI 排查重启",
 };
 
 /**
- * Runs in the api process (the worker cannot report its own death): alerts once when the worker's
- * heartbeat is older than half an hour, and once when it recovers. Several api processes may check;
- * the conditional update lets only one of them send.
+ * Runs in the api process: alerts once when the worker's heartbeat is older than half an hour, and once
+ * when it recovers. The stored state moves only after the message went out, so a failed send is tried
+ * again at the next check; the lock keeps two api processes (two overlap during a deploy) from both sending.
  */
 export async function checkWorkerHeartbeat(): Promise<void> {
-  const [hb] = await sql<{ updated_at: Date }[]>`SELECT updated_at FROM settings WHERE key = 'heartbeat.worker'`;
-  if (!hb) return;
-  const stale = Date.now() - hb.updated_at.getTime() > WORKER_STALE_MS;
-  const next = stale ? "down" : "up";
-  const prior = await readSetting<{ state: string; since: string }>("watchdog.worker");
-  if (!prior && !stale) {
-    await writeSetting("watchdog.worker", { state: "up", since: new Date().toISOString() }, "api");
-    return;
+  type State = { wakePending?: boolean; state?: "up" | "down"; since?: string; claim?: string; expires?: number };
+  const transition = await sql.begin(async tx => {
+    await tx`SELECT pg_advisory_xact_lock(hashtext('watchdog.worker'))`;
+    const hb = await readHeartbeat("worker", tx);
+    if (!hb) return null;
+    const [row] = await tx<{ value: State }[]>`SELECT value FROM settings WHERE key = 'watchdog.worker'`;
+    const prior = row?.value ?? {};
+    const now = Date.now();
+    const state = now - hb.updated_at.getTime() > WORKER_STALE_MS ? "down" as const : "up" as const;
+    const needsWake = state === "down" && prior.wakePending !== false && agentConfigured();
+    if ((prior.expires ?? 0) > now) return "in-flight" as const;
+    if (prior.state === state && !needsWake) return null;
+    const claim = randomUUID();
+    const since = state === "down" ? new Date(prior.state === "down" && prior.since ? prior.since : hb.updated_at) : new Date(now);
+    await tx`INSERT INTO settings (key, value, updated_by) VALUES ('watchdog.worker',
+      ${tx.json({ ...prior, claim, expires: now + 5 * 60_000 })}, 'api')
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = 'api'`;
+    return { prior, state, since, claim, now };
+  });
+  // The other checker may be sending a freshly persisted event right now.
+  if (transition === "in-flight") return;
+  if (transition) {
+    const { state, since, prior, claim, now } = transition;
+    let delivered = false;
+    let wakePending = false;
+    try {
+      if (state === "down") {
+        const woken = await wakeAgent({ ...WORKER_DOWN, since }, now);
+        // A configured hub persists a transport receipt before sending. Only an unconfigured
+        // hub needs the state transition itself retried after credentials become available.
+        wakePending = !woken && !agentConfigured();
+        if (prior.state !== "down") {
+          const msg = formatAlert(woken ? { ...WORKER_DOWN, action: "已自动通知 AI 排查重启；如果半小时还没收到“已恢复”再问 AI" } : WORKER_DOWN, since, now);
+          await sendAlert(msg.title, msg.lines);
+        }
+      } else if (prior.state === "down") {
+        const msg = formatRecovery(WORKER_DOWN.title, new Date(prior.since!), now);
+        await sendAlert(msg.title, msg.lines);
+      }
+      delivered = true;
+    } finally {
+      // This single-statement transaction cannot overwrite a later process's claim.
+      await sql`UPDATE settings SET value = ${delivered ? sql.json({ state, since: since.toISOString(), ...(state === "down" && { wakePending }) }) : sql`value - 'claim' - 'expires'`},
+        updated_at = now() WHERE key = 'watchdog.worker' AND value->>'claim' = ${claim}`;
+    }
+    // A down transition just attempted this incident. Flush pending transport on a later tick.
+    if (state === "down") return;
   }
-  // "since" of a down state is the last heartbeat, so the recovery can say how long it lasted.
-  const since = stale ? hb.updated_at.toISOString() : new Date().toISOString();
-  const claimed = await sql`
-    INSERT INTO settings (key, value, updated_by) VALUES ('watchdog.worker', ${sql.json({ state: next, since })}, 'api')
-    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
-    WHERE settings.value->>'state' IS DISTINCT FROM ${next}
-    RETURNING key`;
-  if (!claimed.length) return;
-  const msg = stale
-    ? formatAlert({ ...WORKER_DOWN, detail: `worker 心跳停在 ${beijingStamp(hb.updated_at)}；看 worker 的日志（docker compose logs worker）` }, hb.updated_at, Date.now())
-    : formatRecovery(WORKER_DOWN.title, new Date(prior?.state === "down" ? prior.since : hb.updated_at), Date.now());
-  await sendAlert(msg.title, msg.lines);
+  await flushAgentEvents();
 }
 
 export function startWorkerWatchdog(): NodeJS.Timeout {
-  const timer = setInterval(() => void checkWorkerHeartbeat().catch(() => {}), 5 * 60_000);
+  const timer = setInterval(() => void checkWorkerHeartbeat().catch((error) => {
+    console.warn(JSON.stringify({ level: "warn", msg: "worker watchdog check failed", err: logError(error) }));
+  }), 5 * 60_000);
   timer.unref();
   return timer;
 }

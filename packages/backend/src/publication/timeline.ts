@@ -1,209 +1,283 @@
-// Home timeline: selected items folded into reading groups (reference SELECTED_READING):
-// one card per story, per fact outside a story, or per standalone article. A card sits at its latest
-// development's first appearance, so a new development brings it back up while a representative swap
-// never moves it; the representative is the first-party pick of the story's initiating fact.
-import type { GroupInfo, TimelineCard, TimelineFilters, TimelineResponse } from "@aihot/contracts/site";
-import { beijingDate } from "@aihot/contracts/time";
+// Selected news timeline: one row per event a day. Ordinary reports fold by fact, and the facts of one
+// event that first appear on the same Beijing day fold into one row: the most reported fact leads and
+// the others are its developments, as the daily lists them (reports/edition.ts). A digest that names
+// only that event joins its row. Standalone and independent-source articles keep their own cards.
+// Each fact stays at its first appearance.
+import { isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
+import type { GroupInfo, GroupReport, TimelineCard, TimelineFilters, TimelineResponse } from "@aihot/contracts/site";
+import { BEIJING_TIMEZONE, beijingDate, beijingMidnight } from "@aihot/contracts/time";
 import { sql } from "../db.ts";
+import { cachedByKey } from "../lib/cache.ts";
+import { pickRepresentative, REPRESENTATIVE_COLUMNS, type RepresentativeRow } from "./representative.ts";
 import { decodeCursor, encodeCursor, InvalidCursorError, queryBinding } from "../lib/cursor.ts";
 import {
-  ITEM_COLUMNS, ITEM_FROM, categoryCondition, channelCondition, selectedCondition, tagCondition, toFeedItemSummary, topicCondition,
+  ITEM_COLUMNS, ITEM_FROM, categoryCondition, channelCondition, tagCondition, toFeedItemSummary,
   type ItemRow,
 } from "./items.ts";
+import { publicSourceName } from "./rules.ts";
+import { compositeCondition, digestStory, evidenceCondition, foldableSelectionCondition, listedCondition, ownFactEvidenceCondition, selectedCondition } from "./scope.ts";
 
 export interface TimelineQuery extends TimelineFilters {
   cursor?: string | null;
   limit?: number;
-  topicTags?: string[] | null;
   now?: Date;
 }
 
-interface GroupRow {
+/** A row of the timeline: its facts (none for a standalone article) and the digests folded under it. */
+/** A row of the timeline: an event's facts of one day, a fact without an event, or a standalone item ("a" + its id). */
+export interface Grouped {
   gk: string;
-  anchor_at: Date;
+  anchor: number;
+  facts: number[];
+  digests: string[];
 }
 
+/**
+ * A cursor is a place in the list as this version folds it. A tl2 cursor is a place in the list folded by
+ * fact: followed here it would return an event's row under cards the page already shows for its facts, so
+ * it is refused and the page starts over from the head.
+ */
+const CURSOR = "tl3";
+
+const beijingDaySql = (at: ReturnType<typeof sql>) => sql`to_char(${at} AT TIME ZONE ${BEIJING_TIMEZONE}, 'YYYY-MM-DD')`;
+
 function filterSql(q: TimelineQuery) {
-  return sql`${channelCondition(q.channel)} ${categoryCondition(q.category)} ${tagCondition(q.tag)} ${topicCondition(q.topicTags)}`;
+  return sql`${channelCondition(q.channel)} ${categoryCondition(q.category)} ${tagCondition(q.tag)}`;
 }
 
 function binding(q: TimelineQuery): string {
-  return queryBinding({ c: q.channel, k: q.category, t: q.tag, p: q.topic ?? null });
-}
-
-/** Representative preference: first-party, full text, higher score, earliest. */
-type RepresentativeRow = Pick<ItemRow, "first_party" | "body_mode" | "score" | "timeline_at">;
-export function pickRepresentative<T extends RepresentativeRow>(rows: T[]): T {
-  return [...rows].sort((a, b) => {
-    if (a.first_party !== b.first_party) return a.first_party ? -1 : 1;
-    if (a.body_mode !== b.body_mode) return a.body_mode === "full" ? -1 : 1;
-    const sa = a.score ?? 0;
-    const sb = b.score ?? 0;
-    if (sa !== sb) return sb - sa;
-    return a.timeline_at.getTime() - b.timeline_at.getTime();
-  })[0]!;
+  return queryBinding({ c: q.channel, k: q.category, t: q.tag });
 }
 
 /**
- * Public pool reports linked to the facts of the given stories and standalone facts, under the same
- * filters (non-selected included): the sets "另有 N 家信源报道" expands and the group counts come from.
+ * Public pool reports linked to the given facts, under the same
+ * filters (non-selected included): the sets "另外 N 家也报道了" expands and the group counts come from.
  */
-async function groupPool(q: TimelineQuery, now: Date, storyIds: number[], factIds: number[]) {
-  if (!storyIds.length && !factIds.length) return [];
-  return sql<{ story_id: number | null; fact_id: number; article_id: string; source_id: string; at: Date }[]>`
-    SELECT DISTINCT f.story_id, f.id AS fact_id, p.article_id, p.source_id, p.timeline_at AS at
+async function groupPool(q: TimelineQuery, now: Date, factIds: number[]) {
+  if (!factIds.length) return [];
+  return sql<{ fact_id: number; article_id: string; source_id: string; timeline_at: Date }[]>`
+    SELECT DISTINCT f.id AS fact_id, p.article_id, p.source_id, p.timeline_at
     FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id JOIN publications p ON p.article_id = fa.article_id
-    WHERE (f.story_id IN ${sql(storyIds.length ? storyIds : [0])} OR f.id IN ${sql(factIds.length ? factIds : [0])})
-      AND p.visibility = 'public' AND p.eligible AND (NOT p.selected OR p.visible_after <= ${now}) ${filterSql(q)}`;
+    WHERE f.id IN ${sql(factIds)}
+      AND ${evidenceCondition()} AND ${listedCondition(now)} ${filterSql(q)}`;
 }
 
 /**
- * The selected set grouped into cards (fact or standalone item) with their anchor times, newest
- * first. Every timeline page, day count and "new items" probe reads this list; it is kept for five
- * seconds per filter scope (a release becomes visible at most that much later).
+ * The selected set grouped into rows (an event's facts of one day, a fact without an event, or a
+ * standalone item) with their anchor times, newest first. Timeline pages and day counts share these
+ * anchors until publication changes.
  */
-const groupedCache = new Map<string, { at: number; rows: Array<{ gk: string; anchor: number }> }>();
-const groupedPending = new Map<string, Promise<Array<{ gk: string; anchor: number }>>>();
-async function groupedAnchors(q: TimelineQuery, now: Date): Promise<Array<{ gk: string; anchor: number }>> {
-  const key = binding(q);
-  const cached = q.now ? undefined : groupedCache.get(key);
-  if (cached && Date.now() - cached.at < 5000) return cached.rows;
-  const pending = q.now ? undefined : groupedPending.get(key);
-  if (pending) return pending;
-  const load = queryGroupedAnchors(q, now);
-  if (q.now) return load;
-  groupedPending.set(key, load);
-  try {
-    const rows = await load;
-    if (groupedCache.size >= 50) groupedCache.delete(groupedCache.keys().next().value!);
-    groupedCache.set(key, { at: Date.now(), rows });
-    return rows;
-  } finally { groupedPending.delete(key); }
+const groupedAnchors = cachedByKey(binding, (q: TimelineQuery) => queryGroupedAnchors(q, new Date()), { freshMs: 5_000, connectedFreshMs: 30_000, maxStaleMs: 60_000, maxKeys: 50, listenHealthy: isCacheNotifyConnected });
+
+registerLocalCacheInvalidator((scope) => {
+  if (matchesCacheScope(scope, ["lists"])) {
+    groupedAnchors.clear();
+  }
+});
+
+
+async function queryGroupedAnchors(q: TimelineQuery, now: Date): Promise<Grouped[]> {
+  // A fact belongs to the day it first appeared, so it never splits across two days; the facts of one
+  // event that share that day share a row. A multi-topic page linked to the facts of exactly one event
+  // joins that event's row of its own day; any other standalone article keeps its card.
+  const rows = await sql<{ gk: string; anchor_at: Date; facts: Array<number | string> | null; digests: string[] | null }[]>`
+    WITH base AS MATERIALIZED (
+      SELECT p.article_id, p.sort_at,
+        CASE WHEN p.fact_id IS NOT NULL AND ${ownFactEvidenceCondition()} AND ${foldableSelectionCondition()} THEN p.fact_id END AS fact_id,
+        (${compositeCondition()} AND ${foldableSelectionCondition()}) AS digest
+      FROM publications p
+      WHERE ${selectedCondition(now)} ${filterSql(q)}
+    ),
+    fact_cards AS (
+      SELECT b.fact_id, min(b.sort_at) AS anchor_at FROM base b WHERE b.fact_id IS NOT NULL GROUP BY b.fact_id
+    ),
+    fact_rows AS (
+      SELECT c.fact_id, c.anchor_at,
+        CASE WHEN f.story_id IS NULL THEN 'f' || c.fact_id::text
+          ELSE 's' || f.story_id::text || ':' || ${beijingDaySql(sql`c.anchor_at`)} END AS gk
+      FROM fact_cards c JOIN facts f ON f.id = c.fact_id
+    ),
+    loose AS (
+      SELECT b.article_id, b.sort_at, CASE WHEN b.digest THEN
+        's' || ${digestStory(sql`b.article_id`)}::text || ':' || ${beijingDaySql(sql`b.sort_at`)} END AS host
+      FROM base b WHERE b.fact_id IS NULL
+    ),
+    members AS (
+      SELECT r.gk, r.anchor_at, r.fact_id, NULL::text AS digest_id FROM fact_rows r
+      UNION ALL
+      SELECT coalesce(h.gk, 'a' || l.article_id), l.sort_at, NULL::bigint, CASE WHEN h.gk IS NOT NULL THEN l.article_id END
+      FROM loose l LEFT JOIN (SELECT DISTINCT gk FROM fact_rows) h ON h.gk = l.host
+    )
+    SELECT gk, min(anchor_at) AS anchor_at,
+      array_agg(fact_id) FILTER (WHERE fact_id IS NOT NULL) AS facts,
+      array_agg(digest_id) FILTER (WHERE digest_id IS NOT NULL) AS digests
+    FROM members GROUP BY gk ORDER BY anchor_at DESC, gk COLLATE "C" DESC`;
+  return rows.map((r) => ({ gk: r.gk, anchor: r.anchor_at.getTime(), facts: (r.facts ?? []).map(Number), digests: r.digests ?? [] }));
 }
 
-async function queryGroupedAnchors(q: TimelineQuery, now: Date) {
-  const rows = (
-    await sql<{ gk: string; anchor_at: Date }[]>`
-      WITH base AS (
-        SELECT p.sort_at, coalesce('s' || p.story_id::text, 'f' || p.fact_id::text, 'a' || p.article_id) AS gk
-        FROM publications p
-        WHERE ${selectedCondition(now)} ${filterSql(q)}
-      )
-      SELECT gk, max(sort_at) AS anchor_at FROM base GROUP BY gk ORDER BY anchor_at DESC, gk COLLATE "C" DESC`
-  ).map((r) => ({ gk: r.gk, anchor: r.anchor_at.getTime() }));
-  return rows;
+/** Counts requested Beijing days over anchors already sorted newest first. */
+export function countTimelineDays(grouped: readonly { anchor: number }[], days: ReadonlySet<string>): Record<string, number> {
+  const firstBelow = (bound: number) => {
+    let lo = 0, hi = grouped.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (grouped[mid]!.anchor >= bound) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+  const counts: Record<string, number> = {};
+  for (const day of days) {
+    const start = beijingMidnight(day).getTime();
+    const count = firstBelow(start) - firstBelow(start + 86_400_000);
+    if (count) counts[day] = count;
+  }
+  return counts;
 }
 
-export async function loadTimeline(q: TimelineQuery): Promise<Omit<TimelineResponse, "hot" | "generatedAt">> {
+export async function loadTimeline(q: TimelineQuery): Promise<Omit<TimelineResponse, "hot">> {
   const now = q.now ?? new Date();
   const limit = Math.min(Math.max(q.limit ?? 20, 1), 40);
   const bind = binding(q);
   let after: { a: number; g: string } | null = null;
   if (q.cursor) {
-    const c = decodeCursor<{ a: number; g: string; b: string }>("tl1", q.cursor);
+    const c = decodeCursor<{ a: number; g: string; b: string }>(CURSOR, q.cursor);
     if (c.b !== bind || typeof c.a !== "number" || typeof c.g !== "string") throw new InvalidCursorError("cursor does not match this query");
     after = { a: c.a, g: c.g };
   }
 
-  // Independent of the page: read alongside it.
-  const refreshAtRead = nextRelease(q, now);
-  refreshAtRead.catch(() => {});
-  const grouped = await groupedAnchors(q, now);
+  // A given clock (tests, replays) reads afresh.
+  const grouped = q.now ? await queryGroupedAnchors(q, now) : await groupedAnchors(q);
   const start = after ? grouped.findIndex((g) => g.anchor < after!.a || (g.anchor === after!.a && g.gk < after!.g)) : 0;
-  const groups: GroupRow[] = (start < 0 ? [] : grouped.slice(start, start + limit + 1)).map((g) => ({ gk: g.gk, anchor_at: new Date(g.anchor) }));
+  const groups = start < 0 ? [] : grouped.slice(start, start + limit + 1);
 
   const page = groups.slice(0, limit);
   const hasMore = groups.length > limit;
+  const cards = await assembleRows(page, q, now);
 
-  const storyIds = page.filter((g) => g.gk.startsWith("s")).map((g) => Number(g.gk.slice(1)));
-  const factIds = page.filter((g) => g.gk.startsWith("f")).map((g) => Number(g.gk.slice(1)));
+  // Day header counts for the days on this page, over the full grouped set.
+  const days = new Set(page.map((g) => beijingDate(g.anchor)));
+  const dayCounts = countTimelineDays(grouped, days);
+
+  const last = page[page.length - 1];
+  const nextCursor = hasMore && last ? encodeCursor(CURSOR, { a: last.anchor, g: last.gk, b: bind }) : null;
+  return { filters: { channel: q.channel, category: q.category, tag: q.tag }, cards, nextCursor, dayCounts };
+}
+
+/**
+ * The rows as home shows them: for each event's day its lead (the most reported fact, as the daily
+ * orders an event's facts), the day's other developments under it, and the counts "另外 N 家" shows.
+ * The article page of a row's lead reads its row here too, so both say the same.
+ */
+async function assembleRows(page: Grouped[], q: TimelineQuery, now: Date): Promise<TimelineCard[]> {
+  const factIds = [...new Set(page.flatMap((g) => g.facts))];
 
   // Read only ranking fields for the whole group; bodies, media and translations are hydrated for this page's representatives.
-  type Member = RepresentativeRow & Pick<ItemRow, "id" | "sort_at"> & { story_id: number | null; fact_id: number };
+  type Member = RepresentativeRow & Pick<ItemRow, "id"> & { fact_id: number; fact_public_id: string | null; story_public_id: string | null; sort_at: Date };
   const [members, pool] = await Promise.all([
-    storyIds.length || factIds.length
+    factIds.length
       ? sql<Member[]>`
-        SELECT p.story_id, p.fact_id, p.article_id AS id, p.first_party, p.body_mode, p.score, p.timeline_at, p.sort_at FROM publications p
-        WHERE (p.story_id IN ${sql(storyIds.length ? storyIds : [0])} OR (p.story_id IS NULL AND p.fact_id IN ${sql(factIds.length ? factIds : [0])}))
-          AND ${selectedCondition(now)} ${filterSql(q)}`
+        SELECT p.fact_id, f.public_id AS fact_public_id, st.public_id::text AS story_public_id, p.article_id AS id, p.body_mode, p.score,
+          p.timeline_at, p.sort_at, ${REPRESENTATIVE_COLUMNS}
+        FROM publications p JOIN sources s ON s.id = p.source_id LEFT JOIN facts f ON f.id = p.fact_id LEFT JOIN stories st ON st.id = f.story_id
+        WHERE p.fact_id IN ${sql(factIds)}
+          AND ${selectedCondition(now)} AND ${ownFactEvidenceCondition()} AND ${foldableSelectionCondition()} ${filterSql(q)}`
       : Promise.resolve([] as Member[]),
-    groupPool(q, now, storyIds, factIds),
+    groupPool(q, now, factIds),
   ]);
-  const groupFactIds = [...new Set([...members.map((m) => m.fact_id), ...pool.map((r) => r.fact_id)])];
-  const factInfo = new Map(
-    groupFactIds.length ? (await sql<{ id: number; public_id: string; title: string }[]>`SELECT id, public_id, title FROM facts WHERE id IN ${sql(groupFactIds)}`).map((f) => [f.id, f]) : [],
-  );
-  const firstSeen = (list: Member[]) => Math.min(...list.map((r) => (r.sort_at ?? r.timeline_at).getTime()));
-
-  const planned: Array<{ key: string; anchorAt: string; id: string; group: GroupInfo | null }> = [];
+  const planned: Array<{ key: string; anchorAt: string; id: string; group: GroupInfo | null; developments: Array<{ id: string; at: number | null }> }> = [];
   for (const g of page) {
+    const anchorAt = new Date(g.anchor).toISOString();
     if (g.gk.startsWith("a")) {
-      planned.push({ key: g.gk, anchorAt: g.anchor_at.toISOString(), id: g.gk.slice(1), group: null });
+      planned.push({ key: g.gk, anchorAt, id: g.gk.slice(1), group: null, developments: [] });
       continue;
     }
-    const id = Number(g.gk.slice(1));
-    const isStory = g.gk.startsWith("s");
-    const byFact = new Map<number, Member[]>();
-    for (const m of members) {
-      if (isStory ? m.story_id !== id : m.story_id !== null || m.fact_id !== id) continue;
-      byFact.set(m.fact_id, [...(byFact.get(m.fact_id) ?? []), m]);
-    }
-    if (byFact.size === 0) continue;
-    const reports = pool.filter((r) => (isStory ? r.story_id === id : r.fact_id === id));
-    // The group stands for its initiating fact, the one first reported; that fact's first-party pick
-    // represents it, or, when it has no selected report, the pick of the earliest fact that has one.
-    const firstReport = new Map<number, number>();
-    for (const r of reports) firstReport.set(r.fact_id, Math.min(firstReport.get(r.fact_id) ?? Infinity, r.at.getTime()));
-    const mainFact = [...firstReport.entries()].sort((x, y) => x[1] - y[1] || x[0] - y[0])[0]?.[0] ?? [...byFact.keys()][0]!;
-    const repRows = byFact.get(mainFact) ?? [...byFact.values()].sort((x, y) => firstSeen(x) - firstSeen(y))[0]!;
-    const rep = pickRepresentative(repRows);
-    const mainReports = reports.filter((r) => r.fact_id === mainFact);
-    const [newestFact, newestRows] = [...byFact.entries()].sort((x, y) => firstSeen(y[1]) - firstSeen(x[1]) || y[0] - x[0])[0]!;
-    const newest = newestFact !== mainFact ? factInfo.get(newestFact) : undefined;
-    const group: GroupInfo = {
-      factId: factInfo.get(mainFact)?.public_id ?? String(mainFact),
-      story: null,
-      additionalSourceCount: Math.max(0, new Set(mainReports.map((r) => r.source_id)).size - 1),
-      // Reports of the facts that have a selected report (the developments), counted once each.
-      reportCount: new Set(reports.filter((r) => byFact.has(r.fact_id)).map((r) => r.article_id)).size,
-      developmentCount: byFact.size,
-      latestDevelopment: newest ? { factId: newest.public_id, title: newest.title, at: new Date(firstSeen(newestRows)).toISOString() } : null,
-    };
-    const showGroup = group.reportCount > 1 || group.developmentCount > 1;
-    planned.push({ key: g.gk, anchorAt: g.anchor_at.toISOString(), id: rep.id, group: showGroup ? group : null });
+    // The most reported fact leads, then the earliest, as the daily orders an event's facts. Like an issue's
+    // cutoff, the count stops at the end of the row's day: what is reported later does not change which fact
+    // leads a day that is over.
+    const dayEnd = beijingMidnight(beijingDate(g.anchor)).getTime() + 86_400_000;
+    const facts = g.facts.flatMap((factId) => {
+      const candidates = members.filter((m) => Number(m.fact_id) === factId);
+      if (!candidates.length) return [];
+      const reports = pool.filter((r) => Number(r.fact_id) === factId);
+      return [{
+        factId, candidates, reports, rep: pickRepresentative(candidates),
+        sources: new Set(reports.filter((r) => r.timeline_at.getTime() < dayEnd).map((r) => r.source_id)).size,
+        at: Math.min(...candidates.map((m) => m.sort_at.getTime())),
+      }];
+    }).sort((a, b) => b.sources - a.sources || a.at - b.at || a.factId - b.factId);
+    const lead = facts[0];
+    if (!lead) continue;
+    const rep = lead.rep;
+    // The other reports are those the row does not already name: a development listed under it is not counted again.
+    const named = new Set(facts.slice(1).map((f) => f.rep.id));
+    const reports = facts.flatMap((f) => f.reports).filter((r) => !named.has(r.article_id));
+    const repSource = reports.find((r) => r.article_id === rep.id)?.source_id;
+    const alsoFactIds = facts.slice(1).flatMap((f) => (f.rep.fact_public_id ? [f.rep.fact_public_id] : []));
+    const group: GroupInfo | null = rep.fact_public_id ? {
+      factId: rep.fact_public_id,
+      ...(alsoFactIds.length ? { alsoFactIds } : {}),
+      additionalSourceCount: new Set(reports.filter((r) => r.source_id !== repSource).map((r) => r.source_id)).size,
+      reportCount: new Set(reports.map((r) => r.article_id)).size,
+      memberIds: [...new Set([...facts.flatMap((f) => f.candidates.map((m) => m.id)), ...g.digests])].sort(),
+    } : null;
+    const developments = [...facts.slice(1).map((f) => ({ id: f.rep.id, at: f.at as number | null })), ...g.digests.map((id) => ({ id, at: null }))];
+    // A lone report names no other; with developments under it the row still carries its members for the unread filter.
+    const showGroup = !!group && (group.reportCount > 1 || developments.length > 0);
+    // The row is the event's of that day: its key stays when another fact takes the lead.
+    const key = rep.story_public_id ? `s:${rep.story_public_id}:${g.gk.slice(g.gk.indexOf(":") + 1)}` : rep.fact_public_id ? `f:${rep.fact_public_id}` : `a${rep.id}`;
+    planned.push({ key, anchorAt, id: rep.id, group: showGroup ? group : null, developments });
   }
 
   // Recheck scope when hydrating: a withdrawal may commit after the narrow representative read.
-  const rows = new Map(planned.length ? (await sql<ItemRow[]>`
-    SELECT ${ITEM_COLUMNS} ${ITEM_FROM} WHERE p.article_id IN ${sql(planned.map((p) => p.id))}
+  const shown = planned.flatMap((p) => [p.id, ...p.developments.map((d) => d.id)]);
+  const rows = new Map(shown.length ? (await sql<ItemRow[]>`
+    SELECT ${ITEM_COLUMNS} ${ITEM_FROM} WHERE p.article_id IN ${sql(shown)}
       AND ${selectedCondition(now)} ${filterSql(q)}`).map((row) => [row.id, row]) : []);
-  const cards: TimelineCard[] = planned.flatMap(({ id, key, anchorAt, group }) => {
+  const cards: TimelineCard[] = planned.flatMap(({ id, key, anchorAt, group, developments }) => {
     const row = rows.get(id);
     if (!row) return [];
-    if (group) group.story = row.story_public_id ? { publicId: row.story_public_id, title: row.story_title ?? "" } : null;
-    return [{ key, anchorAt, item: toFeedItemSummary(row), group }];
+    const others: GroupReport[] = developments.flatMap(({ id: other, at }) => {
+      const r = rows.get(other);
+      return r ? [{
+        id: r.id, title: r.title, source: { id: r.source_id, name: publicSourceName(r.source_name) },
+        timelineAt: new Date(at ?? r.timeline_at.getTime()).toISOString(), originalUrl: r.url,
+      }] : [];
+    }).sort((a, b) => b.timelineAt.localeCompare(a.timelineAt) || a.id.localeCompare(b.id));
+    return [{ key, anchorAt, item: toFeedItemSummary(row), group, ...(others.length ? { developments: others } : {}) }];
   });
-
-  // Day header counts for the days on this page, over the full grouped set.
-  const days = new Set(page.map((g) => beijingDate(g.anchor_at)));
-  const dayCounts: Record<string, number> = {};
-  if (days.size) {
-    for (const g of grouped) {
-      const day = beijingDate(g.anchor);
-      if (days.has(day)) dayCounts[day] = (dayCounts[day] ?? 0) + 1;
-    }
-  }
-
-  const refreshAt = await refreshAtRead;
-  const last = page[page.length - 1];
-  const nextCursor = hasMore && last ? encodeCursor("tl1", { a: last.anchor_at.getTime(), g: last.gk, b: bind }) : null;
-  return { filters: { channel: q.channel, category: q.category, tag: q.tag, topic: q.topic ?? null }, cards, nextCursor, refreshAt, dayCounts };
+  return cards;
 }
 
-/** Earliest pending release in this scope; caches of this scope must expire by then. */
-export async function nextRelease(q: TimelineQuery, now: Date): Promise<string | null> {
-  const [row] = await sql<{ t: Date | null }[]>`
-    SELECT min(p.visible_after) AS t FROM publications p
-    WHERE p.visibility = 'public' AND p.selected AND p.visible_after > ${now} ${filterSql(q)}`;
-  return row?.t ? row.t.toISOString() : null;
+const UNFILTERED: TimelineFilters = { channel: "all", category: null, tag: null };
+const rowsByFact = new WeakMap<Grouped[], Map<number, Grouped>>();
+
+/** Home's unfiltered rows, newest first: read afresh at a given time, else as home has them cached. */
+export const homeRows = (now?: Date): Promise<Grouped[]> => (now ? queryGroupedAnchors(UNFILTERED, now) : groupedAnchors(UNFILTERED));
+
+/**
+ * Rows another list keeps of home's, each with some of its facts and digests (a topic's): assembled as home
+ * assembles its own, so the most reported of the facts kept leads and the counts are home's way.
+ */
+export function assembleKeptRows(rows: Grouped[], now: Date): Promise<TimelineCard[]> {
+  return assembleRows(rows, UNFILTERED, now);
+}
+
+/**
+ * The row of home's unfiltered timeline that an article leads: its group and developments, exactly as
+ * the row shows them. Null when the article leads no row there (a development, a report that is not its
+ * fact's representative, an independent source's own card) or its row names nothing besides it.
+ */
+export async function leadRowOf(articleId: string, factId: number, now?: Date): Promise<{ group: GroupInfo; developments?: GroupReport[] } | null> {
+  const grouped = await homeRows(now);
+  let byFact = rowsByFact.get(grouped);
+  if (!byFact) {
+    byFact = new Map(grouped.flatMap((g) => g.facts.map((f) => [f, g] as const)));
+    rowsByFact.set(grouped, byFact);
+  }
+  const row = byFact.get(factId);
+  if (!row) return null;
+  const [card] = await assembleRows([row], UNFILTERED, now ?? new Date());
+  if (!card || card.item.id !== articleId || !card.group) return null;
+  return { group: card.group, ...(card.developments ? { developments: card.developments } : {}) };
 }

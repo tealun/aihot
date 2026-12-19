@@ -1,72 +1,34 @@
-// Selected-item pushes to the content groups. One card per new fact: a short same-title lease holds
-// back concurrent duplicates until grouping settles the fact, and the fact (or the article when it
-// has none) is the dedupe identity per target. Old, backfilled or silenced items are never pushed.
+// Selected-item pushes to the content groups. One card per event a day: a short same-title lease
+// holds back concurrent duplicates until grouping settles the fact, and the event with the Beijing
+// day of the report's news time (the fact when it belongs to no event, the article when it has no fact) is the
+// dedupe identity per target, so the first of an event's reports to reach a group that day is its card
+// and the event's other facts of the day stay on the site. An independent selected source (the owner's
+// own articles) stands apart as on the site: each of its articles is sent once, and it neither takes nor
+// waits for the card of its event or its fact. A digest naming one event only goes under that event's card
+// of the day, as home folds it under the event's row: once the event has its card that day the digest is not
+// sent on its own; arriving first, it is sent and never takes the event's card, so the event's own news still
+// gets one. Old, backfilled or silenced items are never pushed.
+import { beijingDate } from "@aihot/contracts/time";
 import { sql } from "../db.ts";
 import { sha256 } from "../lib/ids.ts";
-import { itemUrl } from "../publication/links.ts";
-import { CATEGORY_LABELS, type CategoryKey } from "@aihot/contracts/taxonomy";
+import { isIndependentSelectedSource } from "../publication/rules.ts";
 import { deliverContent } from "./deliver.ts";
-import { SITE } from "@aihot/industry/site";
+import { selectedContent } from "./selected-content.ts";
 
-const MAX_AGE_MS = 12 * 3600_000;
 const LEASE_MS = 10 * 60_000;
 
 export type PushOutcome =
   | { status: "pushed" | "skipped"; reason?: string; targets?: Array<{ target: string; status: string }> }
   | { status: "retry"; after: Date; reason: string };
 
-interface Row {
-  article_id: string;
-  selected: boolean;
-  visibility: string;
-  title: string;
-  summary: string | null;
-  reason: string | null;
-  category: CategoryKey | null;
-  source_name: string;
-  url: string;
-  timeline_at: Date;
-  discovered_at: Date;
-  visible_after: Date | null;
-  backfill: boolean;
-  fact_id: number | null;
-  silent: boolean;
-}
-
 function normalizedTitle(t: string) {
   return t.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
 }
 
-function card(r: Row) {
-  const category = r.category ? CATEGORY_LABELS[r.category] : null;
-  const lines = [r.summary, r.reason ? `**推荐理由**：${r.reason}` : null, `来源：${r.source_name}`].filter(Boolean);
-  return {
-    header: { title: { tag: "plain_text", content: r.title }, template: "turquoise" },
-    elements: [
-      ...(category ? [{ tag: "note", elements: [{ tag: "plain_text", content: category }] }] : []),
-      { tag: "div", text: { tag: "lark_md", content: lines.join("\n\n") } },
-      {
-        tag: "action",
-        actions: [
-          { tag: "button", text: { tag: "plain_text", content: `${SITE.name} 查看` }, url: itemUrl(r.article_id), type: "primary" },
-          { tag: "button", text: { tag: "plain_text", content: "原文" }, url: r.url, type: "default" },
-        ],
-      },
-    ],
-  };
-}
-
 export async function pushSelected(articleId: string, now = new Date()): Promise<PushOutcome> {
-  const [r] = await sql<Row[]>`
-    SELECT p.article_id, p.selected, p.visibility, p.title, p.summary, p.reason, p.category, s.name AS source_name, p.url,
-           p.timeline_at, p.discovered_at, p.visible_after, p.backfill, p.fact_id,
-           coalesce((o.fields->>'silent')::boolean, false) AS silent
-    FROM publications p JOIN sources s ON s.id = p.source_id LEFT JOIN editorial_overrides o ON o.article_id = p.article_id
-    WHERE p.article_id = ${articleId}`;
-  if (!r || !r.selected || r.visibility !== "public") return { status: "skipped", reason: "not public selected" };
-  if (r.silent) return { status: "skipped", reason: "silenced" };
-  if (r.backfill || now.getTime() - r.timeline_at.getTime() > MAX_AGE_MS) return { status: "skipped", reason: "not live" };
-  if (r.visible_after && r.visible_after > now) return { status: "retry", after: new Date(r.visible_after.getTime() + 5_000), reason: "release gate" };
+  const content = await selectedContent(articleId, now);
+  if (content.status !== "ready") return content;
+  const r = content.article;
 
   // Same-title lease: a concurrent report with the same headline waits for grouping.
   const leaseKey = `selected-title:${sha256(normalizedTitle(r.title)).slice(0, 24)}`;
@@ -77,7 +39,29 @@ export async function pushSelected(articleId: string, now = new Date()): Promise
     RETURNING holder`;
   if (lease && lease.holder !== articleId && !r.fact_id) return { status: "retry", after: new Date(now.getTime() + 2 * 60_000), reason: "same title in flight" };
 
-  const dedupeKey = r.fact_id ? `selected:fact:${r.fact_id}` : `selected:article:${articleId}`;
-  const targets = await deliverContent({ subjectKind: "selected", subjectId: articleId, dedupeKey, contentAt: r.discovered_at, card: card(r) });
+  // The identity is written with the delivery, so what was sent for an event that day still stands when
+  // its report is regrouped afterwards; a delivery that failed keeps it too, and is sent again by hand.
+  // The day is the report's news time (its arrival, or the moment a partner article was placed): one
+  // held back and selected again after regrouping, past midnight, is still a side of its own day.
+  const own = isIndependentSelectedSource(r.source_id);
+  const byEvent = r.story_id !== null && !own;
+  const hosted = !byEvent && !own ? r.digest_story : null;
+  const eventKey = (story: number) => `selected:story:${story}:${beijingDate(r.timeline_at)}`;
+  const dedupeKey = byEvent ? eventKey(r.story_id!) : r.fact_id && !own ? `selected:fact:${r.fact_id}` : `selected:article:${articleId}`;
+  // A merge moves the facts into the surviving event, not the deliveries: the card an event merged into
+  // this one sent that day is this event's card of the day.
+  const eventCards = async (story: number) =>
+    [eventKey(story), ...(await sql<{ id: number }[]>`SELECT id FROM stories WHERE merged_into = ${story}`).map((s) => eventKey(s.id))];
+  const heldBy = byEvent ? (await eventCards(r.story_id!)).slice(1) : hosted !== null ? await eventCards(hosted) : [];
+  // Across days the fact still gets one card: reports grouped into this fact after one of them was sent
+  // (under an earlier fact, or on an earlier day) still count as sent, and a sibling among the current
+  // members that was sent, may have been, or failed and may still be sent by hand stops the push. The
+  // owner's own articles are nobody's sibling: their cards stand beside the news they discuss.
+  const siblings = r.fact_id && !own
+    ? (await sql<{ article_id: string; source_id: string }[]>`
+        SELECT fa.article_id, a.source_id FROM fact_articles fa JOIN articles a ON a.id = fa.article_id
+        WHERE fa.fact_id = ${r.fact_id} AND fa.article_id <> ${articleId}`).filter((x) => !isIndependentSelectedSource(x.source_id)).map((x) => x.article_id)
+    : [];
+  const targets = await deliverContent({ subjectKind: "selected", subjectId: articleId, dedupeKey, heldBy, contentAt: r.discovered_at, card: content.card, dingtalk: content.dingtalk, siblings });
   return { status: targets.some((t) => t.status === "sent") ? "pushed" : "skipped", targets, reason: targets.length ? undefined : "no new target" };
 }

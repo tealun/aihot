@@ -1,4 +1,4 @@
-# One image for every role: setup (migrations and seed), api, worker and web.
+# One image for every role: setup (migrations and seed), api (web SSR + API), and worker.
 # Build arg NPM_REGISTRY switches the npm registry (e.g. https://registry.npmmirror.com in mainland China).
 FROM node:24-trixie-slim AS base
 WORKDIR /app
@@ -16,6 +16,7 @@ COPY apps/worker/package.json apps/worker/
 COPY packages/backend/package.json packages/backend/
 COPY packages/contracts/package.json packages/contracts/
 COPY industry/package.json industry/
+COPY site/package.json site/
 RUN npm ci --no-audit --no-fund ${NPM_REGISTRY:+--registry=$NPM_REGISTRY}
 COPY . .
 RUN npm run build -w @aihot/web && npm prune --omit=dev --no-audit --no-fund
@@ -26,4 +27,4 @@ COPY --from=build --chown=node:node /app /app
 RUN mkdir -p /data && chown node:node /data
 USER node
 EXPOSE 3000
-CMD ["node", "apps/web/server.ts"]
+CMD ["node", "apps/api/src/main.ts"]

@@ -1,73 +1,29 @@
-// Web list pages: HTML with selectors, Markdown through Jina Reader, and Docusaurus changelogs.
+// Web list pages: HTML with selectors, Markdown through Jina Reader, and dated changelog sections.
 import * as cheerio from "cheerio";
-import { guardedFetch } from "../lib/http-fetch.ts";
+import { marked } from "marked";
+import { guardedFetch, languageHeaders, requireOk } from "../lib/http-fetch.ts";
+import { contentDocument, UnavailablePageError } from "../lib/page-content.ts";
+import { fetchConditionalListing, fetchListing, type ListingRead, type ListingValidator } from "./listing-fetch.ts";
+import { identityKeyForUrl, normalizeUrl } from "../lib/url.ts";
 import { collapseWhitespace, stripTags } from "../lib/text.ts";
-import { readable, type ExtractedBody } from "../content/extract.ts";
+import { isSignInRedirect, isSignInUrl, pagePublicationDate, pageRules, readableDocument, type ExtractedBody } from "../content/readable.ts";
 import { sanitizeBody } from "../content/sanitize.ts";
-import { jinaRead } from "../providers/jina.ts";
+import { articleCover } from "../content/cover.ts";
+import {
+  detectBlockedBody, extractMarkdownBody, extractRscBody, fetchAlternateMarkdown, htmlPageMeta,
+} from "../content/web-page.ts";
+import { JINA_PREFIX, jinaRead } from "../providers/jina.ts";
+import { articleUtcOffset, readPublicationDate, readRelativeDate, type PublicationDate } from "./dates.ts";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
 
-const JINA_PREFIX = "https://r.jina.ai/";
 
-/** A time followed by its zone: "10:00Z", "10:00:00+08:00", "10:00:00 +0000", "10:00:00 GMT". */
-const EXPLICIT_ZONE = /\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*(?:Z|[+-]\d{2}:?\d{2}|GMT|UTC)\b/i;
-
-function atOffset(y: string | number, mo: string | number, d: string | number, h: string | number, mi: string | number, s: string | number, utcOffset: string): Date | null {
-  const p = (n: string | number) => String(n).padStart(2, "0");
-  const t = Date.parse(`${y}-${p(mo)}-${p(d)}T${p(h)}:${p(mi)}:${p(s)}${utcOffset}`);
-  return Number.isFinite(t) ? new Date(t) : null;
-}
-
-/**
- * A published date as a list page or article prints it. Date.parse is kept only where it reads the same
- * on every host: a time with its zone, and an ISO date alone (UTC midnight). Anything else it would read
- * in the server's local zone (UTC in Docker), so "2026-09-26 10:00" is read in the source's offset instead.
- */
-export function parseLooseDate(value: string | null | undefined, utcOffset = "+08:00"): Date | null {
-  if (!value) return null;
-  const v = value.trim();
-  if (!v) return null;
-  if (EXPLICIT_ZONE.test(v) || /^\d{4}-\d{2}-\d{2}$/.test(v)) {
-    const direct = Date.parse(v);
-    if (Number.isFinite(direct) && /\d{4}/.test(v)) return new Date(direct);
+/** A date rule names one element; unrelated tooltips must not hide its visible publication date. */
+function dateFromElement(datetime: string | null | undefined, content: string | null | undefined, title: string | null | undefined, text: string, utcOffset?: string): PublicationDate {
+  for (const value of [datetime, content, title, text]) {
+    const date = readPublicationDate(value, utcOffset);
+    if (date.publishedAt) return date;
   }
-  // 2026-09-26 / 2026/09/26 / 2026-09-26T10:00 / 2026年9月26日 (+ optional time), interpreted in the given offset.
-  const m = /(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?:(?:T|\s*)(\d{1,2}):(\d{2})(?::(\d{2}))?)?/.exec(v);
-  if (m) {
-    const [, y, mo, d, h = "00", mi = "00", s = "00"] = m;
-    return atOffset(y!, mo!, d!, h, mi, s, utcOffset);
-  }
-  // "Sep 26, 2026": Date.parse reads it in the host's zone, so take its fields and place them in the offset.
-  const en = Date.parse(v.replace(/(\d)(st|nd|rd|th)/, "$1"));
-  if (!Number.isFinite(en)) return null;
-  const local = new Date(en);
-  return atOffset(local.getFullYear(), local.getMonth() + 1, local.getDate(), local.getHours(), local.getMinutes(), local.getSeconds(), utcOffset);
-}
-
-/** The datePublished of the page's structured data (JSON-LD, also inside @graph or embedded app state). */
-export function jsonLdPublished($: cheerio.CheerioAPI, html: string): string | null {
-  const find = (v: unknown, depth = 0): string | null => {
-    if (depth > 6 || v === null || typeof v !== "object") return null;
-    if (Array.isArray(v)) {
-      for (const x of v) {
-        const got = find(x, depth + 1);
-        if (got) return got;
-      }
-      return null;
-    }
-    const o = v as Record<string, unknown>;
-    if (typeof o.datePublished === "string" && o.datePublished) return o.datePublished;
-    return find(o["@graph"], depth + 1);
-  };
-  for (const el of $('script[type="application/ld+json"]').toArray()) {
-    try {
-      const got = find(JSON.parse($(el).text()));
-      if (got) return got;
-    } catch {
-      // a broken block: the pattern below may still find it
-    }
-  }
-  return /"datePublished"\s*:\s*"([^"]+)"/.exec(html)?.[1] ?? null;
+  return readRelativeDate(text, new Date(), utcOffset);
 }
 
 /** Prefix rules ignore the scheme: a Jina listing of an http:// address links its posts over http. */
@@ -81,18 +37,26 @@ export function allowed(url: string, source: SourceRow): boolean {
   return allow.length === 0 || allow.some((p) => target.startsWith(p));
 }
 
-/** A link back to the listing page itself (skip links, in-page anchors such as #paper, #blog). */
+/** Query keys that page or filter a listing. Other keys name a post (WordPress /?p=123). */
+const LISTING_PARAMS = /^(page|paged|cat|category|categories|tag|tags|label|labels|author|authors)$/i;
+
+/** A link back to the listing page itself (skip links, in-page anchors such as #paper, #blog, ?page=2). */
 function listingItself(url: string, listing: string): boolean {
-  const bare = (x: URL) => `${x.host}${x.pathname.replace(/\/$/, "")}`;
-  return bare(new URL(url)) === bare(new URL(listing));
+  const bare = (s: string) => {
+    const x = new URL(s);
+    const query = new URL(normalizeUrl(s) ?? s).searchParams;
+    for (const key of [...query.keys()]) if (LISTING_PARAMS.test(key)) query.delete(key);
+    return `${x.host}${x.pathname.replace(/\/$/, "")}?${query}`;
+  };
+  return bare(url) === bare(listing);
 }
 
 /**
- * Navigation a listing links to but that is no post: the listing itself, year archives, and taxonomy,
- * author and pagination pages.
+ * Navigation a listing links to but that is no post: the listing itself, sign-in and registration
+ * pages, year archives, and taxonomy, author and pagination pages.
  */
 function navigationLink(url: string, listing: string): boolean {
-  if (listingItself(url, listing)) return true;
+  if (listingItself(url, listing) || isSignInUrl(url)) return true;
   const u = new URL(url);
   return /\/(label|labels|tag|tags|category|categories|author|authors|page)(\/|$)/i.test(u.pathname) || /\/(19|20)\d{2}(\/\d{1,2})?\/?$/.test(u.pathname);
 }
@@ -111,75 +75,119 @@ function absolute(href: string | undefined, base: string): string | null {
   }
 }
 
-async function fetchListingText(source: SourceRow): Promise<{ text: string; viaJina: boolean; base: string }> {
+async function fetchListingText(source: SourceRow, opts: { force?: boolean } = {}): Promise<{ text: string; document?: ReturnType<typeof contentDocument>; viaJina: boolean; base: string; validator: ListingValidator | null; notModified: boolean }> {
   const url = String(source.config.url ?? "");
   if (!url) throw new FetchError("url missing");
   if (url.startsWith(JINA_PREFIX)) {
     const target = url.slice(JINA_PREFIX.length);
-    const page = await jinaRead(target, { purpose: "source_listing", subject: `source:${source.id}`, cacheToleranceSeconds: source.config.cacheToleranceSeconds, perRead: true });
-    return { text: page.markdown, viaJina: true, base: source.config.baseUrl ?? target };
+    // A listing parsed with selectors asks Jina for the rendered HTML (a site our resolver cannot reach
+    // still gets its dates and titles from the markup); otherwise Jina's Markdown.
+    const format = source.config.parseMode === "html" ? "html" : undefined;
+    const page = await jinaRead(target, { purpose: "source_listing", subject: `source:${source.id}`, cacheToleranceSeconds: source.config.cacheToleranceSeconds, format, removeSelector: "script,style,svg", perRead: true });
+    return { text: page.markdown, viaJina: true, base: source.config.baseUrl ?? target, validator: null, notModified: false };
   }
-  const res = await guardedFetch(url, { headers: { accept: "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8" }, timeoutMs: 25_000 });
-  if (res.status !== 200) throw new FetchError(`HTTP ${res.status}`, res.status);
-  return { text: res.text(), viaJina: false, base: source.config.baseUrl ?? url };
+  const wantsMarkdown = source.config.parseMode === "markdown" || source.config.parseMode === "markdown_changelog";
+  const plain = {
+    accept: wantsMarkdown
+      ? "text/markdown, text/plain;q=0.9, text/html;q=0.8, */*;q=0.5"
+      : "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+    ...languageHeaders(source.config.acceptLanguage),
+  };
+  // The MiMo homepage's validators only cover the shell. Its blog list lives in a separate script.
+  const { res, validator, notModified } = source.config.adapter === "mimo_home"
+    ? { res: await fetchListing(url, { headers: plain, timeoutMs: 25_000 }), validator: null, notModified: false }
+    : await fetchConditionalListing(url, source, plain, { force: opts.force, cursorKey: "listing", timeoutMs: 25_000 });
+  if (notModified) return { text: "", viaJina: false, base: source.config.baseUrl ?? res.url, validator, notModified: true };
+  requireOk(res);
+  const text = res.text();
+  const contentType = res.headers.get("content-type") ?? "";
+  const blocked = detectBlockedBody(text, contentType, url, res.url || url, res.status);
+  if (blocked) throw new UnavailablePageError(blocked.reason);
+  const document = contentDocument(text);
+  return { text, document, viaJina: false, base: source.config.baseUrl ?? res.url, validator, notModified: false };
+}
+
+/** A listing title that is no headline: a label that swallowed its summary, or a call to action. */
+export const isCallToActionTitle = (title: string) => /^(read more|read the blog|learn more|continue reading|more|阅读全文|阅读更多|查看详情|了解更多)$/i.test(title.trim());
+export const needsTitle = (title: string) => title.length > 100 || isCallToActionTitle(title);
+
+/** Image destinations may contain balanced parentheses, including inside a linked card. */
+function withoutImages(md: string): string {
+  let text = "", copiedAt = 0;
+  for (const match of md.matchAll(/!\[[^\]]*\]\(/g)) {
+    if (match.index < copiedAt) continue;
+    let depth = 1, end = match.index + match[0].length;
+    for (; end < md.length && depth; end++) {
+      if (md[end] === "\\") end++;
+      else if (md[end] === "(") depth++;
+      else if (md[end] === ")") depth--;
+    }
+    if (depth) continue;
+    text += md.slice(copiedAt, match.index);
+    copiedAt = end;
+  }
+  return text + md.slice(copiedAt);
 }
 
 export function fromMarkdown(md: string, base: string, source: SourceRow): Candidate[] {
-  const seen = new Set<string>();
+  const seen = new Map<string, Candidate>();
   const out: Candidate[] = [];
   const listing = String(source.config.url ?? base).replace(JINA_PREFIX, "");
   // Card links wrap an image and the text, [![alt](img) ##### Title …](url "Title"): images go first so the
   // link text is plain; a bare image link is then left without a title and skipped, as are nav-length labels.
-  const text = md.replace(/!\[[^\]]*\]\([^)]*\)/g, "");
-  // Listings whose teasers link other articles in their prose (Axios: "capping a [chaotic three weeks](…)")
+  const text = withoutImages(md);
+  // Listings whose teasers link other articles in their prose ("capping a [chaotic three weeks](…)")
   // take only links that begin their line, after heading, list, quote or emphasis marks and image links.
   const startsLine = (at: number) =>
     /^[\s>#*+_|-]*(?:\d+[.)]\s*)?[\s*_]*$/.test(text.slice(text.lastIndexOf("\n", at - 1) + 1, at).replace(/\[\]\([^)]*\)/g, ""));
   for (const m of text.matchAll(/\[([^\]]{6,1000})\]\((https?:\/\/[^)\s]+|\/[^)\s]*)(?:\s+"([^"]*)")?\)/g)) {
     const url = absolute(m[2], base);
-    if (!url || seen.has(url) || !allowed(url, source) || navigationLink(url, listing)) continue;
+    if (!url || !allowed(url, source)) continue;
+    const section = source.config.preserveUrlFragment === true && new URL(url).hash.length > 1 && listingItself(url, listing);
+    if (!section && navigationLink(url, listing)) continue;
     if (source.config.linksStartLine === true && !startsLine(m.index!)) continue;
     const label = collapseWhitespace(m[1]!.replace(/[*_`#]/g, ""));
     // A title attribute the card text already contains is the clean title, without dates and blurbs.
     const attr = collapseWhitespace(m[3] ?? "");
     const title = attr.length >= 6 && label.includes(attr) ? attr : label;
     if (title.length < 6) continue;
-    seen.add(url);
-    out.push({ url, title });
+    const previous = seen.get(url);
+    if (previous) {
+      if (needsTitle(previous.title) && !needsTitle(title)) previous.title = title;
+      continue;
+    }
+    const candidate = { url, title };
+    seen.set(url, candidate);
+    out.push(candidate);
   }
   return out;
 }
 
-export function fromHtml(html: string, base: string, source: SourceRow): Candidate[] {
+export function fromHtml(html: string, base: string, source: SourceRow, document = contentDocument(html)): Candidate[] {
   const c = source.config;
-  const $ = cheerio.load(html);
   const out: Candidate[] = [];
   const seen = new Set<string>();
   const listing = String(c.url ?? base).replace(JINA_PREFIX, "");
-  // Sections of the listing page are posts only for sources that keep fragments as identity.
-  const sectionsArePosts = c.preserveUrlFragment === true;
-  const itemSel: string | undefined = c.itemSelector;
-  const nodes = itemSel ? $(itemSel).toArray() : $("a[href]").toArray();
-  for (const node of nodes) {
-    const el = $(node);
-    const linkEl = c.linkSelector ? (el.is(c.linkSelector) ? el : el.find(c.linkSelector).first()) : el.is("a") ? el : el.find("a[href]").first();
-    const url = absolute(linkEl.attr("href"), base);
-    if (!url || seen.has(url) || !allowed(url, source)) continue;
-    if (!sectionsArePosts && listingItself(url, listing)) continue;
-    const titleEl = c.titleSelector ? (el.is(c.titleSelector) ? el : el.find(c.titleSelector).first()) : linkEl;
-    const title = collapseWhitespace(titleEl.text() || linkEl.attr("title") || "");
+  const datePattern = c.publishedAtRegex ? new RegExp(c.publishedAtRegex) : null;
+  for (const el of document.querySelectorAll(c.itemSelector ?? "a[href]")) {
+    const selector = c.linkSelector ?? "a[href]";
+    const link = el.matches(selector) ? el : el.querySelector(selector);
+    const url = absolute(link?.getAttribute("href") ?? undefined, base);
+    if (!url || seen.has(url) || !allowed(url, source) || isSignInUrl(url)) continue;
+    if (!c.preserveUrlFragment && listingItself(url, listing)) continue;
+    const heading = c.titleSelector ? (el.matches(c.titleSelector) ? el : el.querySelector(c.titleSelector)) : link;
+    const title = collapseWhitespace(heading?.textContent || link?.getAttribute("title") || "");
     if (!title) continue;
-    let publishedAt: Date | null = null;
+    let date: PublicationDate = { publishedAt: null, publicationTime: null };
     if (c.publishedAtSelector) {
-      const dateEl = el.find(c.publishedAtSelector).first();
-      publishedAt = parseLooseDate(dateEl.attr("datetime") ?? dateEl.attr("title") ?? dateEl.text(), c.publishedAtUtcOffset);
+      const d = el.querySelector(c.publishedAtSelector);
+      date = dateFromElement(d?.getAttribute("datetime"), d?.getAttribute("content"), d?.getAttribute("title"), d?.textContent ?? "", c.publishedAtUtcOffset);
     }
-    if (!publishedAt && c.publishedAtRegex) {
-      const m = new RegExp(c.publishedAtRegex).exec($.html(el));
-      publishedAt = parseLooseDate(m?.[1], c.publishedAtUtcOffset);
+    if (!date.publishedAt && datePattern) {
+      date = readPublicationDate(datePattern.exec(el.outerHTML)?.[1], c.publishedAtUtcOffset);
     }
     seen.add(url);
-    out.push({ url, title, publishedAt });
+    out.push({ url, title, ...date });
   }
   return out;
 }
@@ -188,23 +196,57 @@ export function fromHtml(html: string, base: string, source: SourceRow): Candida
 const DATE_HEADING = /^(?:[^\d:：]{1,12}[:：])?\s*(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?$/;
 
 /** The day a date heading names, at midnight in the source's offset (Date.parse would read "时间: …" in the host's zone). */
-function headingDate(title: string, utcOffset = "+08:00"): Date | null | undefined {
+function headingDate(title: string, utcOffset = "+08:00"): PublicationDate | undefined {
   const m = DATE_HEADING.exec(title);
   if (!m) return undefined;
-  const t = Date.parse(`${m[1]}-${m[2]!.padStart(2, "0")}-${m[3]!.padStart(2, "0")}T00:00:00${utcOffset}`);
-  return Number.isFinite(t) ? new Date(t) : null;
+  return readPublicationDate(`${m[1]}/${m[2]}/${m[3]}`, utcOffset);
+}
+
+/** Intercom renders each date heading and paragraph in sibling blocks, with persistent heading IDs. */
+function fromIntercomChangelog(html: string, base: string, source: SourceRow): Candidate[] {
+  const $ = cheerio.load(html);
+  const out: Candidate[] = [];
+  $("article .intercom-interblocks-subheading3:has(h3[id]), article .intercom-interblocks-subheading:has(h2[id])").each((_i, node) => {
+    const block = $(node);
+    const heading = block.find("h2[id], h3[id]").first();
+    const date = readPublicationDate(heading.text(), source.config.publishedAtUtcOffset ?? "+00:00");
+    if (!date.publishedAt) return;
+    const parts: string[] = [];
+    const titles: string[] = [];
+    let next = block.next();
+    while (next.length && !next.find("h2, h3").length) {
+      parts.push($.html(next));
+      const paragraph = next.find("p").first();
+      const text = collapseWhitespace(paragraph.text());
+      if (text && paragraph.children().length === 1 && paragraph.children().first().is("b, strong") && text === collapseWhitespace(paragraph.children().first().text())) titles.push(text);
+      next = next.next();
+    }
+    const bodyHtml = sanitizeBody(parts.join(""), base);
+    const bodyText = stripTags(bodyHtml);
+    if (!bodyText.trim()) return;
+    const url = new URL(base);
+    url.hash = heading.attr("id")!;
+    if (!allowed(url.toString(), source)) return;
+    out.push({
+      url: url.toString(), identityKey: identityKeyForUrl(url.toString(), { keepFragment: true })!,
+      title: titles.join(" · ") || collapseWhitespace(heading.text()), ...date,
+      bodyHtml, bodyText, bodyStatus: "ok",
+    });
+  });
+  return out;
 }
 
 function fromDocusaurusChangelog(html: string, base: string, source: SourceRow): Candidate[] {
   const $ = cheerio.load(html);
   const out: Candidate[] = [];
+  const offset = source.config.publishedAtUtcOffset;
   // A date heading is no update itself: it dates the updates under it, up to the next h2.
-  let sectionDate: Date | null = null;
+  let sectionDate: PublicationDate | null = null;
   $("article h2[id], article h3[id], .markdown h2[id], .markdown h3[id]").each((_i, h) => {
     const head = $(h);
     const id = head.attr("id")!;
     const title = collapseWhitespace(head.text().replace(/​/g, "").replace(/#$/, ""));
-    const date = headingDate(title, source.config.publishedAtUtcOffset);
+    const date = headingDate(title, offset);
     if (date !== undefined) {
       sectionDate = date;
       return;
@@ -223,7 +265,7 @@ function fromDocusaurusChangelog(html: string, base: string, source: SourceRow):
       url,
       identityKey: `url:${url}`,
       title,
-      publishedAt: parseLooseDate(title) ?? sectionDate ?? parseLooseDate(stripTags(bodyHtml).slice(0, 80)),
+      ...[readPublicationDate(title, offset), sectionDate, readPublicationDate(stripTags(bodyHtml).slice(0, 80), offset)].find(d => d?.publishedAt),
       bodyHtml,
       bodyText: stripTags(bodyHtml),
       bodyStatus: "ok",
@@ -232,10 +274,32 @@ function fromDocusaurusChangelog(html: string, base: string, source: SourceRow):
   return out;
 }
 
+/** Markdown documentation keeps section addresses in explicit {#…} or {% id="…" %} heading annotations. */
+function fromMarkdownChangelog(markdown: string, base: string, source: SourceRow): Candidate[] {
+  const tokens = marked.lexer(markdown);
+  const out: Candidate[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const heading = tokens[i]!;
+    if (heading.type !== "heading" || heading.depth !== 2) continue;
+    const anchor = /\s+\{(?:#([\w-]+)|%\s*id="([\w-]+)"\s*%)\}\s*$/.exec(heading.text);
+    if (!anchor) continue;
+    const title = heading.text.slice(0, anchor.index).trim();
+    let end = i + 1;
+    while (end < tokens.length) {
+      const next = tokens[end]!;
+      if (next.type === "heading" && next.depth <= 2) break;
+      end++;
+    }
+    const url = `${base.replace(/#.*$/, "")}#${anchor[1] ?? anchor[2]}`;
+    if (!allowed(url, source)) continue;
+    const bodyHtml = sanitizeBody(marked.parser(tokens.slice(i + 1, end), { async: false }), base);
+    out.push({ url, title, ...readPublicationDate(title, source.config.publishedAtUtcOffset), bodyHtml, bodyText: stripTags(bodyHtml), bodyStatus: "ok" });
+  }
+  return out;
+}
+
 async function fetchScript(url: string): Promise<string> {
-  const res = await guardedFetch(url, { timeoutMs: 25_000 });
-  if (res.status !== 200) throw new FetchError(`HTTP ${res.status} for ${url}`, res.status);
-  return res.text();
+  return requireOk(await guardedFetch(url, { timeoutMs: 25_000 }), url).text();
 }
 
 /** A double-quoted string literal in minified script. */
@@ -302,16 +366,23 @@ async function fromMimoHome(html: string, base: string, source: SourceRow): Prom
   throw new FetchError("mimo_home: no Blog list in the homepage's chunks");
 }
 
-export async function fetchWebList(source: SourceRow): Promise<Candidate[]> {
-  const { text, viaJina, base } = await fetchListingText(source);
+export async function readWebList(source: SourceRow, opts: { force?: boolean } = {}): Promise<ListingRead> {
+  const { text, document, viaJina, base, validator, notModified } = await fetchListingText(source, opts);
+  if (notModified) return { candidates: [], validator, notModified: true };
   const mode = source.config.adapter === "mimo_home" ? "mimo_home" : source.config.parseMode ?? (viaJina ? "markdown" : "html");
   let out: Candidate[];
   if (mode === "mimo_home") out = await fromMimoHome(text, base, source);
   else if (mode === "markdown") out = fromMarkdown(text, base, source);
   else if (mode === "docusaurus_changelog") out = fromDocusaurusChangelog(text, base, source);
-  else out = fromHtml(text, base, source);
+  else if (mode === "markdown_changelog") out = fromMarkdownChangelog(text, base, source);
+  else if (mode === "intercom_changelog") out = fromIntercomChangelog(text, base, source);
+  else out = fromHtml(text, base, source, document);
   if (out.length === 0) throw new FetchError(`no items matched (${mode})`);
-  return out;
+  return { candidates: out, validator, notModified: false };
+}
+
+export async function fetchWebList(source: SourceRow): Promise<Candidate[]> {
+  return (await readWebList(source, { force: true })).candidates;
 }
 
 export interface DetailNeed {
@@ -322,60 +393,83 @@ export interface DetailNeed {
   body?: boolean;
 }
 
+/** Which detail rules read a paid Jina rendering rather than the source HTML. */
+export function jinaDetailFields(source: SourceRow) {
+  const listing = String(source.config.url ?? "").startsWith(JINA_PREFIX);
+  const detail = source.config.detail;
+  return { date: listing && !!detail?.publishedAtRegex, title: listing && !!detail?.titleRegex };
+}
+
 /**
  * What a listing's detail pages add (config.detail): the date, title and summary its rules find. Each
  * rule reads the rendering it was written for. For a listing read through Jina, regexes match Jina's
  * text ("Published Time: …", "# Heading"), so that paid rendering is bought only when such a rule is
  * needed; selectors and page metadata read the page's own HTML.
  */
-export async function fetchDetail(url: string, source: SourceRow, need: DetailNeed): Promise<{ publishedAt: Date | null; title: string | null; summary: string | null; body: ExtractedBody | null }> {
+export async function fetchDetail(url: string, source: SourceRow, need: DetailNeed): Promise<PublicationDate & { title: string | null; summary: string | null; body: ExtractedBody | null }> {
   const d = source.config.detail ?? {};
-  const jinaListing = String(source.config.url ?? "").startsWith(JINA_PREFIX);
-  const dateInJina = need.date && jinaListing && !!d.publishedAtRegex;
-  const titleInJina = need.title && jinaListing && !!d.titleRegex;
+  const offset = articleUtcOffset(source.config);
+  const fields = jinaDetailFields(source);
+  const dateInJina = need.date && fields.date;
+  const titleInJina = need.title && fields.title;
   const jina = dateInJina || titleInJina ? (await jinaRead(url, { purpose: "source_detail", subject: `source:${source.id}` })).raw : null;
   let html: string | null = null;
-  let body: ExtractedBody | null = null;
+  let page: { document: ReturnType<typeof contentDocument>; url: string; whole: boolean } | null = null;
   if ((need.date && !dateInJina) || (need.title && !titleInJina) || need.summary) {
-    const res = await guardedFetch(url, { timeoutMs: 20_000 });
-    if (res.status === 200) {
-      html = res.text();
-      if (need.body && /html/.test(res.headers.get("content-type") ?? "")) {
-        try { body = readable(html, res.url); }
-        catch { /* A failed extraction must not discard the detail metadata. */ }
-      }
-    }
+    // The rules read a page's head and byline. A page past the size limit (a long paper with inline
+    // figures) is read up to it rather than failing on every run; a body cut there is not kept.
+    const res = requireOk(await guardedFetch(url, { headers: languageHeaders(source.config.acceptLanguage), timeoutMs: 20_000, truncate: true }), "detail");
+    // A sign-in form is no detail page: its title, date and text are not the post's.
+    if (isSignInRedirect(url, res.url)) throw new UnavailablePageError("redirected to a sign-in form");
+    html = res.text();
+    const contentType = res.headers.get("content-type") ?? "";
+    const blocked = detectBlockedBody(html, contentType, url, res.url || url, res.status, { truncated: res.truncated });
+    if (blocked) throw new UnavailablePageError(blocked.reason);
+    page = { document: contentDocument(html), url: res.url, whole: !res.truncated && /html/i.test(contentType) };
   }
-  const $ = html === null ? null : cheerio.load(html);
+  const document = page?.document;
 
-  let publishedAt: Date | null = null;
-  const dateText = dateInJina ? jina : html;
-  if (need.date && dateText !== null) {
-    if ($ && !dateInJina && d.publishedAtSelector) {
-      const el = $(d.publishedAtSelector).first();
-      publishedAt = parseLooseDate(el.attr("datetime") ?? el.attr("title") ?? el.text(), d.publishedAtUtcOffset);
+  let date: PublicationDate = { publishedAt: null, publicationTime: null };
+  if (need.date) {
+    // The source's rule first. An authoritative rule is the only source of the date: when its byline is
+    // missing, no other timestamp on the page (an update time, a related post) stands in for it.
+    const dateText = dateInJina ? jina : html;
+    if (document && !dateInJina && d.publishedAtSelector) {
+      const el = document.querySelector(d.publishedAtSelector);
+      if (el) date = dateFromElement(el.getAttribute("datetime"), el.getAttribute("content"), el.getAttribute("title"), el.textContent ?? "", offset);
     }
-    if (!publishedAt && d.publishedAtRegex) publishedAt = parseLooseDate(new RegExp(d.publishedAtRegex).exec(dateText)?.[1], d.publishedAtUtcOffset);
-    // An authoritative rule is the only source of the date: when its byline is missing, no other
-    // timestamp on the page (an update time, a related post) stands in for it.
+    if (!date.publishedAt && d.publishedAtRegex && dateText !== null) date = readPublicationDate(new RegExp(d.publishedAtRegex).exec(dateText)?.[1], offset);
     const authoritative = d.publishedAtAuthoritative === true && !!(d.publishedAtSelector || d.publishedAtRegex);
-    if (!publishedAt && $ && !dateInJina && !authoritative) {
-      const meta = $('meta[property="article:published_time"], meta[name="pubdate"], meta[itemprop="datePublished"]').attr("content");
-      publishedAt = parseLooseDate(meta) ?? parseLooseDate(jsonLdPublished($, html!)) ?? parseLooseDate($("time[datetime]").first().attr("datetime"));
-    }
+    if (!date.publishedAt && page && !authoritative) date = pagePublicationDate(page.document, offset);
   }
 
   let title: string | null = null;
   if (need.title) {
     const titleText = titleInJina ? jina : html;
     if (d.titleRegex && titleText !== null) title = collapseWhitespace(new RegExp(d.titleRegex, "m").exec(titleText)?.[1] ?? "") || null;
-    else if (d.titleSelector && $) title = collapseWhitespace($(d.titleSelector).first().text()) || null;
+    else if (d.titleSelector && document) title = collapseWhitespace(document.querySelector(d.titleSelector)?.textContent ?? "") || null;
   }
 
   let summary: string | null = null;
-  if (need.summary && $) {
-    const el = $(d.summarySelector).first();
-    summary = collapseWhitespace(el.attr("content") ?? el.text()) || null;
+  if (need.summary && document && d.summarySelector) {
+    const el = document.querySelector(d.summarySelector);
+    summary = collapseWhitespace(el?.getAttribute("content") ?? el?.textContent ?? "") || null;
   }
-  return { publishedAt, title, summary, body };
+
+  // The body last, from the same document: Readability changes what it reads.
+  let body: ExtractedBody | null = null;
+  if (need.body && page?.whole && !d.bodyUrlSuffix) {
+    const rules = pageRules(source.config);
+    try {
+      const alt = html ? await fetchAlternateMarkdown(html, page.url, { headers: languageHeaders(rules.acceptLanguage), timeoutMs: 20_000 }) : null;
+      if (alt?.status === "ok" && !detectBlockedBody(alt.text, alt.contentType, alt.askedUrl, alt.url, 200)) {
+        body = extractMarkdownBody(alt.text, alt.url, htmlPageMeta(html!, page.url, rules.utcOffset));
+      }
+      if (!body) body = readableDocument(page.document, page.url, rules);
+      if (!body && html) body = extractRscBody(html, page.url, rules);
+    } catch { /* A failed extraction must not discard the detail metadata. */ }
+    // Outside it: a failure of the store while checking the cover fails the read, which is retried.
+    if (body) body = { ...body, cover: await articleCover(body.cover ?? null, url, page.url, source.id) };
+  }
+  return { ...date, title, summary, body };
 }

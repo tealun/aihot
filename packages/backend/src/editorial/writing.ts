@@ -1,7 +1,11 @@
+import { beijingDate } from "@aihot/contracts/time";
+import { describePublicationTime } from "../sources/dates.ts";
 // The writing side of the analysis: the prefilter's and the content understanding's inputs, the
 // title/summary prompts for everything else, the output parsing and the deterministic guards. The
 // wording lives in the industry pack (industry/prompts/); a failed guard falls back without a repair call.
 import { IDENTITY_CONTEXT_ALIASES, IDENTITY_LEXICON, PUBLISHER_DOMAINS } from "@aihot/industry/taxonomy";
+import { stripTagMarkup, isChineseText as looksZh } from "../lib/text.ts";
+export { isChineseText as looksZh } from "../lib/text.ts";
 import { onlyXArticleLink } from "../sources/x.ts";
 import type { AnalyzeInputArticle } from "./input.ts";
 import { promptText } from "./prompts.ts";
@@ -9,22 +13,39 @@ import { promptText } from "./prompts.ts";
 export const PREFILTER_SYSTEM = promptText("prefilter");
 export const UNDERSTAND_SYSTEM = promptText("understand");
 
-/** A body longer than this is cut (whole bodies are sent; a few run past the context). */
-export const MAX_BODY_CHARS = 60_000;
-const capBody = (s: string) => (s.length > MAX_BODY_CHARS ? s.slice(0, MAX_BODY_CHARS) : s);
+/** Long bodies are truncated head+tail (9,000 head + 3,000 tail codepoints) so opening facts and closing conditions both stay visible. */
+export const MAX_BODY_CHARS = 12_000;
+export const MAX_BODY_HEAD_CHARS = 9_000;
+export const MAX_BODY_TAIL_CHARS = 3_000;
 
-// ── Text helpers ─────────────────────────────────────────────────────────────────────────────
+/** Codepoint-safe head+tail truncation that never splits UTF-16 surrogate pairs (e.g. emojis). */
+export function truncateBodyHeadTail(
+  s: string,
+  maxChars = MAX_BODY_CHARS,
+  headChars = MAX_BODY_HEAD_CHARS,
+  tailChars = MAX_BODY_TAIL_CHARS,
+): string {
+  const limit = Math.max(0, Math.floor(maxChars));
+  // UTF-16 length <= limit guarantees Unicode codepoint count <= limit without allocating.
+  if (s.length <= limit) return s;
+  const cps = Array.from(s);
+  if (cps.length <= limit) return s;
+  const head = Math.min(Math.max(0, Math.floor(headChars)), limit);
+  const tail = Math.min(Math.max(0, Math.floor(tailChars)), limit - head);
+  const omitted = cps.length - head - tail;
+  const headText = cps.slice(0, head).join("");
+  if (tail === 0) return `${headText}\n【原文共 ${cps.length} 字符，后文省略 ${omitted} 字符】`;
+  const tailText = cps.slice(cps.length - tail).join("");
+  return `${headText}\n\n【原文共 ${cps.length} 字符，此处省略中段 ${omitted} 字符，以下为文末摘录】\n\n${tailText}`;
+}
+
+const capBody = (s: string) => truncateBodyHeadTail(s);
+
+// Text helpers
 
 export function clampText(s: string, maxChars: number): string {
   const codepoints = Array.from(s);
   return codepoints.length <= maxChars ? s : codepoints.slice(0, maxChars).join("") + "…";
-}
-
-export function looksZh(s: string): boolean {
-  if (!/[一-鿿]/.test(s)) return false;
-  if (/[぀-ヿ]/.test(s)) return false; // Japanese kana
-  if (/[가-힯]/.test(s)) return false; // Hangul
-  return true;
 }
 
 /** Short tweet: under 100 characters of Chinese, under 500 of other text. */
@@ -37,9 +58,7 @@ export function isShortTweet(text: string): boolean {
 /** HTML, URLs (whose /2025/ paths models took for years) and entities out of article text. */
 export function cleanArticleTextForLLM(s: string): string {
   if (!s) return "";
-  return s
-    .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
+  return stripTagMarkup(s.replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, " "))
     .replace(/https?:\/\/\S+/gi, " ")
     .replace(/&nbsp;/gi, " ")
     .replace(/&amp;/gi, "&")
@@ -70,7 +89,7 @@ export function needsShortTweetTranslation(text: string): boolean {
   return englishRuns.some((run) => run.replace(/\s+/g, "").length >= 10);
 }
 
-// ── The material as the prefilter and the content understanding read it ─────────────────────
+// The material as the prefilter and the content understanding read it
 
 /** The post is an X Article's link whose article could not be fetched. */
 const unfetchedXArticle = (a: AnalyzeInputArticle) => !!a.xPost && a.bodyStatus !== "ok" && onlyXArticleLink(String(a.xPost.text ?? ""));
@@ -91,7 +110,7 @@ export function renderContext(a: AnalyzeInputArticle, opts: { annotateQuoted?: b
   const name = a.xPost?.authorName || a.author;
   const handle = a.xPost?.handle;
   if (name || handle) lines.push(`【作者】${[name, handle ? `@${handle}` : null].filter(Boolean).join(" · ")}`);
-  if (a.publishedAt) lines.push(`【发布时间】${a.publishedAt.toISOString()}`);
+  if (a.publishedAt) lines.push(`【发布时间】${describePublicationTime(a.publishedAt, a.publicationTime)}`);
   const media = (a.xPost?.media ?? a.media ?? []) as Array<{ kind?: string }>;
   const images = media.filter((m) => m.kind === "image").length;
   const videos = media.filter((m) => m.kind === "video").length;
@@ -102,11 +121,12 @@ export function renderContext(a: AnalyzeInputArticle, opts: { annotateQuoted?: b
   const quoted = a.xPost?.quoted?.text ? a.xPost.quoted : null;
   if (quoted) {
     const label = quoted.handle ? `@${quoted.handle}` : "原推";
+    const quotedBody = capBody(String(quoted.text));
     if (opts.annotateQuoted) {
       lines.push(`【引用 ${label}】（以下是作者转发/引用的**他人**内容，不是作者本人的产出）`);
-      lines.push(String(quoted.text));
+      lines.push(quotedBody);
     } else {
-      lines.push(`【引用 ${label}】${quoted.text}`);
+      lines.push(`【引用 ${label}】${quotedBody}`);
     }
   }
   lines.push("");
@@ -120,7 +140,7 @@ export function renderContext(a: AnalyzeInputArticle, opts: { annotateQuoted?: b
 /** The prefilter's user message: the context as a JSON string (the prompt was tuned on this form). */
 export const prefilterUser = (a: AnalyzeInputArticle) => JSON.stringify(renderContext(a));
 
-/** Nothing to judge beyond the title: the prefilter's BLOCK then means "wait for material". */
+/** No text beyond the title: no body, feed excerpt, post or quoted text. */
 export function missingEvidence(a: AnalyzeInputArticle): boolean {
   return !a.bodyText?.trim() && !a.excerpt?.trim() && !String(a.xPost?.text ?? "").trim() && !String(a.xPost?.quoted?.text ?? "").trim();
 }
@@ -128,7 +148,7 @@ export function missingEvidence(a: AnalyzeInputArticle): boolean {
 export const understandUser = (a: AnalyzeInputArticle) =>
   ["请按系统规则理解以下单篇材料，一次返回全部六个字段。", renderContext(a, { annotateQuoted: true })].join("\n\n");
 
-// ── Identity context and guard ────────────────────────────────────────────────────────────────
+// Identity context and guard
 
 const lexiconName = (id: string) => IDENTITY_LEXICON.find((e) => e.id === id)?.name ?? null;
 
@@ -166,6 +186,8 @@ export interface TranslateInput {
   quotedText?: string;
   quotedAuthor?: string;
   publishedAt?: Date;
+  publicationTime?: string | null;
+  discoveredAt?: Date | null;
 }
 
 export function translateInputOf(a: AnalyzeInputArticle): TranslateInput {
@@ -182,6 +204,8 @@ export function translateInputOf(a: AnalyzeInputArticle): TranslateInput {
     quotedText: a.xPost?.quoted?.text ? String(a.xPost.quoted.text) : undefined,
     quotedAuthor: a.xPost?.quoted?.handle ? String(a.xPost.quoted.handle) : undefined,
     publishedAt: a.publishedAt ?? undefined,
+    publicationTime: a.publicationTime,
+    discoveredAt: a.discoveredAt ?? null,
   };
 }
 
@@ -230,7 +254,7 @@ export function enforceIdentity(input: TranslateInput, copy: { titleZh: string; 
   };
 }
 
-// ── Answer-first summary length ──────────────────────────────────────────────────────────────
+// Answer-first summary length
 
 export function compactAnswerFirstSummary(summary: string, maxChars = 190): string {
   const text = summary.trim().replace(/\s*\n+\s*/g, " ");
@@ -242,16 +266,16 @@ export function compactAnswerFirstSummary(summary: string, maxChars = 190): stri
     result += sentence;
     if (result.length >= 80) break;
   }
-  if (result.length >= 50) return result.trim();
-  // The first sentence alone is too long: cut at a clause boundary, never inside a name or number.
-  const clauses = text.match(/[^，；：、,;:]+[，；：、,;:]?/gu) ?? [text];
-  result = "";
+  // Whole sentences, even a short one, read better than half of the next.
+  if (result) return result.trim();
+  // The first sentence alone is too long: cut at a clause boundary, never inside a name, number or enumeration.
+  const clauses = text.match(/[^，；,;]+[，；,;]?/gu) ?? [text];
   for (const clause of clauses) {
     if ((result + clause).length + 1 > maxChars) break;
     result += clause;
     if (result.length >= 80) break;
   }
-  return result.length >= 50 ? `${result.replace(/[，；：、,;:]$/u, "")}。` : text;
+  return result.length >= 50 ? `${result.replace(/[，；,;]$/u, "")}。` : text;
 }
 
 function answerFirstSummaryLengthOk(summary: string, input: TranslateInput): boolean {
@@ -271,18 +295,34 @@ export function finalizeCopy(input: TranslateInput, copy: { titleZh: string; sum
   return enforceIdentity(input, { titleZh: copy.titleZh, summaryZh });
 }
 
-// ── Title/summary prompts for items the content understanding does not write ─────────────────
+// Title/summary prompts for items the content understanding does not write
 
 const sourceName = (name?: string) => name?.trim() || "（未注明）";
 
 function anchorDate(d: Date | undefined): string {
   if (!d || Number.isNaN(d.getTime())) return "未注明";
-  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
+  return beijingDate(d);
+}
+
+export function buildWritingDirectives(input: TranslateInput): string {
+  const isX = input.sourceKind === "x_search";
+  const short = isShortTweetInput(input);
+  const mode = short ? "short_post" : isX ? "long_post" : "article";
+  const lines = ["<writing>", `【文案模式】${mode}`];
+  // Never embed wall-clock `new Date()` here: cross-midnight retries must keep the exact same
+  // user prompt hash so completed structure_summarize_article receipts are reused without double billing.
+  if (mode === "article") {
+    const publishedDate = input.publicationTime?.length === 10 ? input.publicationTime : anchorDate(input.publishedAt);
+    const discoveredDate = input.discoveredAt && !Number.isNaN(input.discoveredAt.getTime()) ? beijingDate(input.discoveredAt) : null;
+    lines.push(`【时间锚点】原文发布日期：${publishedDate}${discoveredDate ? `；收录日期：${discoveredDate}` : ""}（仅供理解时序，不要把相对时间换算成年份写进摘要）`);
+  }
+  lines.push(identityPrompt(input), "</writing>");
+  return lines.join("\n");
 }
 
 export function buildArticlePrompt(input: TranslateInput): string {
   return promptText("summarize-article", {
-    publishedDate: anchorDate(input.publishedAt),
+    publishedDate: input.publicationTime?.length === 10 ? input.publicationTime : anchorDate(input.publishedAt),
     today: anchorDate(new Date()),
     sourceName: sourceName(input.sourceName),
     identity: identityPrompt(input),

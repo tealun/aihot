@@ -1,349 +1,186 @@
-// Event grouping. A report attaches to a fact, the same real-world occurrence, and
-// facts hang on a story, an occurrence with its direct developments. Recall: the same title-and-
-// summary embedding on both sides over the reports of the last 14 days, plus the same URL and the X
-// post a post replies to or quotes. Identity: one three-way relation judgement over the candidate
-// facts with their representative reports fully described (relate.ts); a merge that is not obvious
-// from similarity is confirmed by a second vendor before it is written; a development attaches only
-// to the fact that started its story, so stories do not grow by chaining. Manual corrections are
-// never overwritten; a revision keeps its membership unless an editor asks for a regroup. When a
-// report is firmly tied to two stories, their roots are compared directly and the stories merge
-// when both models see one story (consolidate); stories that stay apart though reports keep tying
-// them list each other as related (linkRelatedStories). A story a regrouped report leaves without
-// reports merges into where it went, so its address keeps working. A report waiting for a regroup
-// (regroup_pending) is not evidence for others until it is decided again, so a regroup in discovery
-// order sees what live grouping would have seen. Discussion posts that found no story get another
-// look when a report founds a fact close to them (rematchSignals); history (isHistorical) founds no
-// event. Runs serially (queue concurrency 1).
-import { modelFor } from "../editorial/models.ts";
-import { sql, type Db } from "../db.ts";
-import { newShortId, newUuid, sha256 } from "../lib/ids.ts";
-import { chatJson } from "../providers/llm.ts";
-import { BudgetExceededError, ReceiptBusyError, completeReceipt } from "../providers/receipts.ts";
-import { embeddingsAvailable, ensureEmbeddings } from "../providers/embeddings.ts";
-import { isHistorical, STALE_ON_DISCOVERY_MS } from "../content/materials.ts";
+// Plane 2 editorial grouping orchestrator:
+// Deterministic-first Conflict-Guarded Monotonic Union-Find (CG-UF) + Story Core Launch Anchor
+// backed by the 60d in-memory ActiveEditorialIndex (~6 MiB) and 256d INT8 embeddings, with compact
+// single-call gray-zone arbitration via modelRoute("group"), decoupled Plane 4 selection_value_check
+// (selection-value.ts), and Plane 3 hot_signal delegation (signals.ts).
+//
+// Outage policy (all-provider outage):
+// - Non-selected /all reports degrade conservatively to deterministic CG-UF (0 Hard-FP) and
+//   complete immediately so /all never stalls.
+// - Zero-collision selection candidates complete immediately when vectors are available.
+// - Selection candidates with any gray-zone, 60d selected collision, or embedding outage stay strictly
+//   `pending` (readable in /all, withheld from 精选 and Feishu push) until any provider recovers.
+import type { Int8Vector } from "@aihot/contracts/grouping";
+import { beijingDate, beijingMidnight } from "@aihot/contracts/time";
+import { isHistorical } from "../content/materials.ts";
+import { quotedTweetId } from "../content/posts.ts";
+import { sql, type Db, type Tx } from "../db.ts";
+import { modelRoute } from "../editorial/models.ts";
 import { enqueue, QUEUES } from "../jobs/queue.ts";
-import { publishArticle } from "../publication/publish.ts";
-import { mergeStoryInto } from "./merge.ts";
+import { newShortId, newUuid } from "../lib/ids.ts";
+import { shutdownSignal } from "../lib/shutdown.ts";
+import { collapseWhitespace } from "../lib/text.ts";
+import { editorialPolicy } from "../modules.ts";
+import { embeddingsAvailable, ensureInt8Embeddings } from "../providers/embeddings.ts";
+import { chatJson } from "../providers/llm.ts";
+import { completeReceipt, failedReceiptId, failureKind } from "../providers/receipts.ts";
+import { publishArticle, publishArticleTx, republishTx, type PublishResult } from "../publication/publish.ts";
+import { echoesOfIndependent, independentOfEcho, isIndependentSelectedSource } from "../publication/rules.ts";
+import { latestCompositeCondition } from "../publication/scope.ts";
+import { syncArticleEventCopyTx } from "./copy.ts";
 import {
-  BATCH_SYSTEM, BatchSchema, PAIR_SYSTEM, PairSchema, RELATE_PROMPT_VERSION, SIGNAL_SYSTEM, STORY_REVIEW_MIN_CONFIDENCE, SignalSchema, TIE_MIN_CONFIDENCE,
-  batchUser, firmlyTied, lexicalSimilarity, looksLikeRoundup, pairUser, reportText, sameOccurrence, signalTarget, storyForDevelopment, verdictsByFact,
-  type CandidateView, type Relation, type ReportView, type Verdict,
+  completeLinkFactCompatible,
+  evaluateFactAttach,
+  evaluateStoryAttach,
+  THRESHOLDS,
+  withinFactSpan,
+  type IndexedFact,
+} from "./graph.ts";
+import { activeEditorialIndex, signalWaitingRing } from "./index.ts";
+import { mergeStoryInto } from "./merge.ts";
+import { candidateViews, factCards, relatedPosts } from "./recall.ts";
+import {
+  completeDecisions,
+  developmentAnchor,
+  GRAY_PROMPT_VERSION,
+  GRAY_SYSTEM,
+  GraySchema,
+  grayJudgeUser,
+  reportText,
+  sameOccurrence,
+  storyForDevelopment,
+  TIE_MIN_CONFIDENCE,
+  verdictsByFact,
+  type CandidateView,
+  type ReportView,
+  type SelectionValue,
+  type Verdict,
 } from "./relate.ts";
+import {
+  alreadyOnCard,
+  checkIndependentEcho,
+  evaluateSelectionValue,
+  factHasCard,
+  HISTORICAL_ARCHIVE_REASON,
+  NO_SELECTED_COVERAGE,
+  readerOf,
+  retireCardTx,
+  type Reader,
+} from "./selection-value.ts";
+import { extractSignature, isRollingUrl, safeSliceCodePoints } from "./signature.ts";
+import {
+  finishRematch,
+  GroupingSupersededError,
+  groupSignal,
+  lockCurrentRevision,
+  manualDecision,
+  markGrouped,
+  recordDecision,
+  recordSignal,
+  type DecisionCandidate,
+  type GroupResult,
+  type RematchTask,
+} from "./signals.ts";
 
-export const GROUP_PROMPT_VERSION = RELATE_PROMPT_VERSION;
-/** Reports discovered this recently are candidates (keyed on discovery, so an old page found today still meets its peers). */
-const RECALL_DAYS = 14;
-const RECALL_MIN_COSINE = 0.6;
-const RECALL_TOP_FACTS = 10;
-/** A merge with a candidate less similar than this is confirmed by the review model before it is written. */
-const CONFIRM_BELOW_COSINE = 0.85;
-/** Discussion posts are judged only against clear candidates, and attach without a call when nearly identical. */
-const SIGNAL_MIN_COSINE = 0.72;
-const SIGNAL_AUTO_COSINE = 0.92;
-const SIGNAL_TOP_FACTS = 4;
+export { finishRematch, recordSignal, type GroupResult, type RematchTask };
+
+const GRAY_SAME_OCC_MIN_CONF = 0.78;
+const GRAY_SAME_STORY_MIN_CONF = 0.82;
 
 interface ArticleRow {
   id: string;
+  revision: number;
   title: string;
   url: string;
   published_at: Date | null;
+  publication_time: string | null;
   discovered_at: Date;
   grouped_at: Date | null;
   body_text: string | null;
-  x_post: { tweetId?: string; replyTo?: string | null; quoted?: { url?: string } | null } | null;
+  x_post: { tweetId?: string; replyTo?: string | null; quoted?: { tweetId?: string | null; url?: string } | null } | null;
   source_id: string;
   source_name: string;
   signal_group_id: string | null;
   first_party: boolean;
   participation_mode: string;
-  regroup_pending: boolean;
+  processing_state: string;
   backfill: boolean;
 }
 
-interface PoolRow {
-  article_id: string;
-  fact_id: number;
-  story_id: number;
-  fact_title: string;
+type Decision = GroupResult & { followUp?: RematchTask };
+
+export interface GroupOptions {
+  deferRematch?: boolean;
+  /** Discussion evidence only (hot_signal sources): attach to a story, never create one. */
+  signalOnly?: boolean;
+  /** An editor asked for this decision again (requestRegroup). */
+  regroup?: boolean;
 }
 
-interface Recalled {
-  factId: number;
-  storyId: number;
-  factTitle: string;
-  score: number;
+const round3 = (n: number) => Math.round(n * 1000) / 1000;
+
+function isOutageLike(error: unknown): boolean {
+  const kind = failureKind(error);
+  return kind === "outage" || kind === "budget" || kind === "off";
 }
 
-export function participantKey(source: { id: string; signal_group_id: string | null }): string {
-  return source.signal_group_id ? `group:${source.signal_group_id}` : `source:${source.id}`;
-}
+// Compact gray-zone identity judgement (single call with modelRoute("group") failover)
 
-// ---------------------------------------------------------------------------
-// Recall
-// ---------------------------------------------------------------------------
-
-/** A membership is evidence unless its report waits for a regroup; a manual one always is. */
-const trusted = (alias: string) =>
-  sql`(${sql(alias)}.manual OR NOT EXISTS (SELECT 1 FROM regroup_pending rp WHERE rp.article_id = ${sql(alias)}.article_id))`;
-
-/**
- * The fact that started a story: the one whose earliest trusted report came first. Fact ids do not
- * follow time once stories merge or come from an import, and an emptied fact starts nothing.
- */
-const rootFactOf = (story: ReturnType<typeof sql> | number) => sql`(
-  SELECT y.id FROM facts y
-  JOIN fact_articles z ON z.fact_id = y.id AND z.role IN ('primary', 'report') AND ${trusted("z")}
-  JOIN publications q ON q.article_id = z.article_id
-  WHERE y.story_id = ${story}
-  ORDER BY coalesce(q.published_at, q.discovered_at), y.id
-  LIMIT 1)`;
-
-/** Reports of the recall window that belong to a live fact; those waiting for a regroup only when asked for (the warm-up). */
-async function recallPool(withWaiting = false): Promise<PoolRow[]> {
-  return sql<PoolRow[]>`
-    SELECT fa.article_id, fa.fact_id, f.story_id, f.title AS fact_title
-    FROM fact_articles fa
-    JOIN facts f ON f.id = fa.fact_id
-    JOIN stories st ON st.id = f.story_id AND st.merged_into IS NULL
-    JOIN articles a ON a.id = fa.article_id
-    WHERE fa.role IN ('primary', 'report') AND ${withWaiting ? sql`true` : trusted("fa")} AND a.discovered_at > now() - make_interval(days => ${RECALL_DAYS})`;
-}
-
-/** The public title and summary of reports (the analysis when a report has no publication yet). */
-async function reportTexts(ids: string[]): Promise<Map<string, string>> {
-  if (ids.length === 0) return new Map();
-  const rows = await sql<{ id: string; title: string; summary: string | null }[]>`
-    SELECT a.id, coalesce(p.title, an.title_zh, a.title) AS title, coalesce(p.summary, an.summary_zh, '') AS summary
-    FROM articles a
-    LEFT JOIN publications p ON p.article_id = a.id
-    LEFT JOIN LATERAL (SELECT title_zh, summary_zh FROM analyses x WHERE x.article_id = a.id ORDER BY input_revision DESC, id DESC LIMIT 1) an ON true
-    WHERE a.id = ANY(${ids})`;
-  return new Map(rows.map((r) => [r.id, reportText(r.title, r.summary)]));
-}
-
-// Vectors of the recall window stay in the worker process; only new or changed texts are embedded
-// (and stored) again. Grouping is serial, so one process holds the whole window.
-const vectorCache = new Map<string, { hash: string; vector: Float32Array }>();
-
-async function vectorsFor(items: Array<{ id: string; text: string }>): Promise<Map<string, Float32Array>> {
-  const out = new Map<string, Float32Array>();
-  const missing: Array<{ id: string; text: string; hash: string }> = [];
-  for (const it of items) {
-    const hash = sha256(it.text);
-    const cached = vectorCache.get(it.id);
-    if (cached && cached.hash === hash) out.set(it.id, cached.vector);
-    else missing.push({ ...it, hash });
-  }
-  if (missing.length) {
-    const got = await ensureEmbeddings("article", missing.map((m) => ({ id: m.id, text: m.text })));
-    for (const m of missing) {
-      const v = got.get(m.id);
-      if (!v) continue;
-      const vector = Float32Array.from(v);
-      vectorCache.set(m.id, { hash: m.hash, vector });
-      out.set(m.id, vector);
-    }
-  }
-  if (vectorCache.size > 30_000) vectorCache.clear();
-  return out;
-}
-
-/**
- * Embeds every report of the recall window that has no stored vector yet, within the embedding
- * budget (waiting when it is exhausted). Run before a deploy that changes the embedded text or
- * before a regroup, so the first grouping job does not spend its retries on the backlog.
- */
-export async function warmRecallWindow(onProgress?: (done: number, total: number) => void): Promise<{ total: number; embedded: number }> {
-  if (!embeddingsAvailable()) return { total: 0, embedded: 0 };
-  // Reports waiting for a regroup included: each counts again once its turn comes.
-  const ids = [...new Set((await recallPool(true)).map((r) => r.article_id))];
-  const texts = await reportTexts(ids);
-  const items = ids.map((id) => ({ id, text: texts.get(id) ?? "" })).filter((x) => x.text);
-  const stored = new Set((await sql<{ ref_id: string; text_hash: string }[]>`
-    SELECT ref_id, text_hash FROM embeddings WHERE kind = 'article' AND ref_id = ANY(${items.map((i) => i.id)})`)
-    .map((r) => `${r.ref_id}:${r.text_hash}`));
-  const missing = items.filter((i) => !stored.has(`${i.id}:${sha256(i.text)}`));
-  let done = 0;
-  for (let i = 0; i < missing.length; i += 100) {
-    const batch = missing.slice(i, i + 100);
-    for (;;) {
-      try {
-        await ensureEmbeddings("article", batch);
-        break;
-      } catch (error) {
-        // The worker may be embedding the same texts for a live grouping job: that batch is covered.
-        if (error instanceof ReceiptBusyError) break;
-        if (!(error instanceof BudgetExceededError)) throw error;
-        await new Promise((r) => setTimeout(r, (error.retryAfterSeconds + 1) * 1000));
-      }
-    }
-    done += batch.length;
-    onProgress?.(done, missing.length);
-  }
-  return { total: items.length, embedded: missing.length };
-}
-
-function cosine32(a: Float32Array, b: Float32Array): number {
-  let dot = 0, na = 0, nb = 0;
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i]! * b[i]!;
-    na += a[i]! * a[i]!;
-    nb += b[i]! * b[i]!;
-  }
-  return na && nb ? dot / Math.sqrt(na * nb) : 0;
-}
-
-/**
- * Facts whose reports are similar to the query text: the best report of each fact counts. Boosted
- * facts (a post the query replies to or quotes) are always included.
- */
-async function recallFacts(queryId: string, queryText: string, minScore: number, top: number, boost: PoolRow[] = []): Promise<Recalled[]> {
-  const pool = (await recallPool()).filter((r) => r.article_id !== queryId);
-  const best = new Map<number, Recalled>();
-  const consider = (r: PoolRow, score: number) => {
-    const prev = best.get(r.fact_id);
-    if (!prev || score > prev.score) best.set(r.fact_id, { factId: r.fact_id, storyId: r.story_id, factTitle: r.fact_title, score });
-  };
-  if (pool.length) {
-    if (!embeddingsAvailable()) {
-      const texts = await reportTexts([...new Set(pool.map((r) => r.article_id))]);
-      for (const r of pool) {
-        const s = lexicalSimilarity(queryText, texts.get(r.article_id) ?? "");
-        if (s >= 0.25) consider(r, s);
-      }
-    } else {
-      // Window members already in the cache keep their vector (a later revision of their text is
-      // picked up when the cache turns over); only new members and the query are embedded now.
-      const ids = [...new Set(pool.map((r) => r.article_id))];
-      const uncached = ids.filter((id) => !vectorCache.has(id));
-      const texts = await reportTexts(uncached);
-      const fresh = await vectorsFor([{ id: queryId, text: queryText }, ...uncached.map((id) => ({ id, text: texts.get(id) ?? "" })).filter((x) => x.text)]);
-      const mine = fresh.get(queryId);
-      if (mine) {
-        for (const r of pool) {
-          const v = fresh.get(r.article_id) ?? vectorCache.get(r.article_id)?.vector;
-          if (!v) continue;
-          const s = cosine32(mine, v);
-          if (s >= minScore) consider(r, s);
-        }
-      }
-    }
-  }
-  for (const r of boost) consider(r, 1);
-  return [...best.values()].sort((a, b) => b.score - a.score).slice(0, top);
-}
-
-/**
- * What the judge sees of a candidate fact: its representative report (first-party first, else the
- * earliest), its size, and whether it started its story (rootFactOf).
- */
-async function candidateViews(recalled: Recalled[]): Promise<CandidateView[]> {
-  if (recalled.length === 0) return [];
-  const rows = await sql<{
-    fact_id: number; story_id: number; fact_title: string; subject: string | null; action: string | null; object: string | null; occurred_at: Date | null;
-    title: string; summary: string | null; source: string; first_party: boolean; at: Date; members: number; root_fact_id: number;
-  }[]>`
-    SELECT DISTINCT ON (fa.fact_id) fa.fact_id, f.story_id, f.title AS fact_title, f.subject, f.action, f.object, f.occurred_at,
-           p.title, p.summary, s.name AS source, p.first_party, coalesce(p.published_at, p.discovered_at) AS at,
-           (SELECT count(*) FROM fact_articles x WHERE x.fact_id = fa.fact_id AND x.role IN ('primary', 'report') AND ${trusted("x")}) AS members,
-           ${rootFactOf(sql`f.story_id`)} AS root_fact_id
-    FROM fact_articles fa
-    JOIN facts f ON f.id = fa.fact_id
-    JOIN publications p ON p.article_id = fa.article_id
-    JOIN sources s ON s.id = p.source_id
-    WHERE fa.fact_id = ANY(${recalled.map((r) => r.factId)}) AND fa.role IN ('primary', 'report') AND ${trusted("fa")}
-    ORDER BY fa.fact_id, (fa.role = 'primary') DESC, p.timeline_at ASC`;
-  const byFact = new Map(rows.map((r) => [Number(r.fact_id), r]));
-  return recalled.flatMap((r) => {
-    const row = byFact.get(r.factId);
-    if (!row) return [];
-    return [{
-      factId: r.factId,
-      storyId: Number(row.story_id),
-      factTitle: row.fact_title,
-      members: Number(row.members),
-      storyRoot: Number(row.root_fact_id) === r.factId,
-      score: r.score,
-      report: {
-        title: row.title, source: row.source, firstParty: row.first_party, at: row.at, summary: row.summary,
-        frame: { subject: row.subject, action: row.action, object: row.object, occurredAt: row.occurred_at ? row.occurred_at.toISOString().slice(0, 10) : null },
-      },
-    }];
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Judgement
-// ---------------------------------------------------------------------------
-
-async function judgeBatch(articleId: string, query: ReportView, cands: CandidateView[]): Promise<{ verdicts: Map<number, Verdict>; receiptId: number }> {
+async function judgeGray(
+  articleId: string,
+  query: ReportView,
+  cands: CandidateView[],
+  mode: "fact" | "story",
+): Promise<{ verdicts: Map<number, Verdict>; receiptId: number }> {
   const res = await chatJson({
-    model: await modelFor("group"), purpose: "group_article", subject: `article:${articleId}`, promptVersion: RELATE_PROMPT_VERSION,
-    system: BATCH_SYSTEM, user: batchUser(query, cands), schema: BatchSchema, temperature: 0, maxTokens: 200 + 90 * cands.length,
+    ...(await modelRoute("group")),
+    purpose: "group_gray",
+    subject: `article:${articleId}:${mode}`,
+    attemptTag: articleId,
+    promptVersion: GRAY_PROMPT_VERSION,
+    system: GRAY_SYSTEM,
+    user: grayJudgeUser(query, cands, mode),
+    schema: GraySchema.refine(
+      (value) => completeDecisions(value.decisions, cands.length),
+      "Every candidate requires exactly one decision",
+    ),
+    temperature: 0,
+    maxTokens: 512,
   });
   return { verdicts: verdictsByFact(res.data.decisions, cands), receiptId: res.receiptId };
 }
 
-/** The review model reads both reports on their own; a merge stands only when it agrees. */
-async function confirmMerge(articleId: string, query: ReportView, cand: CandidateView): Promise<{ relation: Relation; receiptId: number }> {
-  const res = await chatJson({
-    model: await modelFor("groupReview"), purpose: "group_review", subject: `article:${articleId}:fact:${cand.factId}`, promptVersion: RELATE_PROMPT_VERSION,
-    system: PAIR_SYSTEM, user: pairUser(query, cand.report), schema: PairSchema, temperature: 0, maxTokens: 400,
-  });
-  return { relation: res.data.relation, receiptId: res.receiptId };
-}
+// Story/Fact creation and membership helpers
 
-async function judgeSignal(articleId: string, query: ReportView, cands: CandidateView[]): Promise<{ verdicts: Map<number, Verdict>; receiptId: number }> {
-  const res = await chatJson({
-    model: await modelFor("group"), purpose: "group_signal", subject: `article:${articleId}`, promptVersion: RELATE_PROMPT_VERSION,
-    system: SIGNAL_SYSTEM, user: batchUser(query, cands, "帖子"), schema: SignalSchema, temperature: 0, maxTokens: 150 + 60 * cands.length,
-  });
-  return { verdicts: verdictsByFact(res.data.decisions, cands), receiptId: res.receiptId };
-}
-
-// ---------------------------------------------------------------------------
-// Writes
-// ---------------------------------------------------------------------------
-
-async function createStory(db: Db, title: string, at: Date): Promise<number> {
+async function createStory(db: Db, title: string, at: Date, reportContext: string): Promise<number> {
+  const cleanTitle = editorialPolicy().sanitizeEventCopy?.({ title, reportContext }).title ?? title;
   const [row] = await db<{ id: number }[]>`
-    INSERT INTO stories (public_id, title, status, first_report_at, latest_at, origin)
-    VALUES (${newUuid()}, ${title}, 'active', ${at}, ${at}, 'model') RETURNING id`;
-  return row!.id;
+    INSERT INTO stories (public_id, title, first_report_at, latest_at, origin)
+    VALUES (${newUuid()}, ${cleanTitle}, ${at}, ${at}, 'model') RETURNING id`;
+  return Number(row!.id);
 }
 
-async function createFact(db: Db, storyId: number, title: string, frame: Record<string, any> | null, at: Date): Promise<number> {
-  const occurred = typeof frame?.occurredAt === "string" && /^\d{4}-\d{2}-\d{2}$/.test(frame.occurredAt) ? new Date(`${frame.occurredAt}T00:00:00+08:00`) : null;
+async function createFact(db: Db, storyId: number, title: string, frame: Record<string, any> | null, at: Date, reportContext: string): Promise<number> {
+  let occurred = typeof frame?.occurredAt === "string" && /^\d{4}-\d{2}-\d{2}$/.test(frame.occurredAt) ? beijingMidnight(frame.occurredAt) : null;
+  if (occurred && (!Number.isFinite(+occurred) || beijingDate(occurred) !== frame!.occurredAt)) occurred = null;
+  const rawConditions = Array.isArray(frame?.conditions)
+    ? frame.conditions.map((c: { text?: string }) => c.text).filter(Boolean).join("；") || null
+    : null;
+  const cleaned = editorialPolicy().sanitizeEventCopy
+    ? editorialPolicy().sanitizeEventCopy!({
+        title,
+        reportContext,
+        conditions: rawConditions,
+        subject: frame?.subject ?? null,
+        action: frame?.action ?? null,
+        object: frame?.object ?? null,
+      })
+    : { title, conditions: rawConditions, subject: frame?.subject ?? null, action: frame?.action ?? null, object: frame?.object ?? null };
   const [row] = await db<{ id: number }[]>`
-    INSERT INTO facts (public_id, story_id, title, subject, action, object, occurred_at, created_at)
-    VALUES (${`f${newShortId(8)}`}, ${storyId}, ${title}, ${frame?.subject ?? null}, ${frame?.action ?? null}, ${frame?.object ?? null}, ${occurred}, ${at})
+    INSERT INTO facts (public_id, story_id, title, subject, action, object, conditions, occurred_at, created_at)
+    VALUES (${`f${newShortId(8)}`}, ${storyId}, ${cleaned.title}, ${cleaned.subject}, ${cleaned.action}, ${cleaned.object}, ${cleaned.conditions}, ${occurred}, ${at})
     RETURNING id`;
-  return row!.id;
-}
-
-async function recordSignal(db: Db, storyId: number, articleId: string, source: { id: string; signal_group_id: string | null }, kind: "editorial" | "signal", observedAt: Date) {
-  await db`
-    INSERT INTO story_signals (story_id, article_id, participant_key, source_id, kind, observed_at)
-    VALUES (${storyId}, ${articleId}, ${participantKey(source)}, ${source.id}, ${kind}, ${observedAt})
-    ON CONFLICT (story_id, article_id) DO NOTHING`;
-  await db`UPDATE stories SET latest_at = GREATEST(coalesce(latest_at, ${observedAt}), ${observedAt}),
-              first_report_at = LEAST(coalesce(first_report_at, ${observedAt}), ${observedAt}), updated_at = now()
-            WHERE id = ${storyId}`;
-}
-
-type DecisionCandidate = { id: number; score: number; relation?: Relation; confidence?: number };
-
-async function recordDecision(db: Db, articleId: string, factId: number | null, storyId: number | null, verdict: string, candidates: DecisionCandidate[], receiptId: number | null) {
-  await db`INSERT INTO grouping_decisions (article_id, fact_id, story_id, verdict, candidates, receipt_id)
-           VALUES (${articleId}, ${factId}, ${storyId}, ${verdict}, ${db.json(candidates as never)}, ${receiptId})`;
-}
-
-/** A manual membership, or "keep standalone": either wins over any model decision. */
-async function manualDecision(db: Db, articleId: string): Promise<{ factId: number | undefined } | null> {
-  const [manual] = await db<{ fact_id: number }[]>`SELECT fact_id FROM fact_articles WHERE article_id = ${articleId} AND manual LIMIT 1`;
-  if (manual) return { factId: manual.fact_id };
-  const [standalone] = await db`SELECT 1 FROM grouping_overrides WHERE article_id = ${articleId}`;
-  return standalone ? { factId: undefined } : null;
+  return Number(row!.id);
 }
 
 /** The automatic membership a report already has (a revision keeps it). */
@@ -356,509 +193,1035 @@ async function currentMembership(articleId: string): Promise<{ factId: number; s
 }
 
 /**
- * An explicit regroup starts from a clean slate: automatic memberships and heat evidence go, manual
- * ones stay. Returns the stories the report was a report of.
+ * A clean slate (an editor's regroup, a composite, material too thin for an identity): automatic
+ * memberships and heat evidence go, manual ones stay. Returns the stories the report was a report of.
+ * The caller holds the article's row lock.
  */
-async function resetAutomatic(articleId: string): Promise<number[]> {
-  return sql.begin(async (tx) => {
-    await tx`SELECT 1 FROM articles WHERE id = ${articleId} FOR UPDATE`;
-    const left = await tx<{ story_id: number }[]>`
-      SELECT DISTINCT f.story_id FROM fact_articles fa JOIN facts f ON f.id = fa.fact_id
-      WHERE fa.article_id = ${articleId} AND NOT fa.manual AND fa.role IN ('primary', 'report') AND f.story_id IS NOT NULL`;
-    await tx`DELETE FROM fact_articles WHERE article_id = ${articleId} AND NOT manual`;
-    await tx`DELETE FROM story_signals WHERE article_id = ${articleId}`;
-    return left.map((r) => Number(r.story_id));
-  });
+export async function resetAutomatic(tx: Tx, articleId: string): Promise<number[]> {
+  if (await manualDecision(tx, articleId)) return [];
+  const left = await tx<{ story_id: number }[]>`
+    SELECT DISTINCT f.story_id FROM fact_articles fa JOIN facts f ON f.id = fa.fact_id
+    WHERE fa.article_id = ${articleId} AND NOT fa.manual AND fa.role IN ('primary', 'report') AND f.story_id IS NOT NULL`;
+  await tx`DELETE FROM fact_articles WHERE article_id = ${articleId} AND NOT manual`;
+  await tx`DELETE FROM story_signals WHERE article_id = ${articleId}`;
+  return left.map((r) => Number(r.story_id));
 }
 
 /**
- * Stories the report sat in before (its reset, or an earlier decision) that hold no report now keep
- * their address: each merges into the report's story, so its public id redirects there.
+ * Stories the report sat in before (its earlier decisions) that hold no report now keep their
+ * address: each merges into the report's story, so its public id redirects there.
  */
-async function redirectEmptiedStories(articleId: string, left: number[], storyId: number): Promise<number[]> {
+async function redirectEmptiedStories(articleId: string, storyId: number): Promise<number[]> {
   const emptied = await sql<{ id: number }[]>`
     SELECT st.id FROM stories st
-    WHERE (st.id = ANY(${left}::bigint[]) OR st.id IN (SELECT d.story_id FROM grouping_decisions d WHERE d.article_id = ${articleId}))
+    WHERE st.id IN (SELECT d.story_id FROM grouping_decisions d WHERE d.article_id = ${articleId})
       AND st.id <> ${storyId} AND st.merged_into IS NULL
       AND NOT EXISTS (SELECT 1 FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id WHERE f.story_id = st.id AND fa.role IN ('primary', 'report'))`;
   const redirected: number[] = [];
   for (const { id } of emptied) {
-    if (await mergeStoryInto(Number(id), storyId, `报道已全部移走，旧地址跳到报道所在事件（最后一篇 ${articleId}）`, "grouping")) redirected.push(Number(id));
+    if (await mergeStoryInto(Number(id), storyId, `报道已全部移走，旧地址跳到报道所在事件（最后一篇 ${articleId}）`, "grouping")) {
+      redirected.push(Number(id));
+    }
   }
   return redirected;
 }
 
-async function markGrouped(articleId: string) {
-  await sql`UPDATE articles SET grouped_at = coalesce(grouped_at, now()) WHERE id = ${articleId}`;
+async function finalizePublicationTx(
+  tx: Tx,
+  articleId: string,
+  replaces?: { ids: string[]; title: string },
+  rematch?: { defer: boolean; task: RematchTask },
+): Promise<{ retired?: string[]; shown: PublishResult | null }> {
+  const shown = await republishTx(tx, articleId);
+  if (rematch?.defer) await enqueue(QUEUES.rematch, rematch.task, {}, tx);
+  if (!replaces || !shown?.selected || shown.visibility !== "public") return { shown };
+  for (const id of replaces.ids) await retireCardTx(tx, id, replaces.title);
+  return { retired: replaces.ids, shown };
 }
 
-/** The live fact another report of the same page, or the X post this one replies to or quotes, belongs to. */
-async function relatedPosts(a: ArticleRow): Promise<{ sameUrl: PoolRow | null; referenced: PoolRow[] }> {
-  const [sameUrl] = await sql<PoolRow[]>`
-    SELECT fa.article_id, fa.fact_id, f.story_id, f.title AS fact_title
-    FROM articles b JOIN fact_articles fa ON fa.article_id = b.id AND fa.role IN ('primary', 'report')
-    JOIN facts f ON f.id = fa.fact_id JOIN stories st ON st.id = f.story_id AND st.merged_into IS NULL
-    WHERE b.url = ${a.url} AND b.id <> ${a.id} AND ${trusted("fa")} ORDER BY fa.created_at LIMIT 1`;
-  const ids = [a.x_post?.replyTo ?? null, a.x_post?.quoted?.url ? (/\/status\/(\d+)/.exec(a.x_post.quoted.url)?.[1] ?? null) : null].filter((x): x is string => !!x);
-  const referenced = ids.length
-    ? await sql<PoolRow[]>`
-        SELECT fa.article_id, fa.fact_id, f.story_id, f.title AS fact_title
-        FROM articles b JOIN fact_articles fa ON fa.article_id = b.id AND fa.role IN ('primary', 'report')
-        JOIN facts f ON f.id = fa.fact_id JOIN stories st ON st.id = f.story_id AND st.merged_into IS NULL
-        WHERE b.identity_key = ANY(${ids.map((id) => `x:${id}`)}) AND b.id <> ${a.id} AND ${trusted("fa")}`
-    : [];
-  return { sameUrl: sameUrl ?? null, referenced };
+function syncSelectedIndexAfterCommit(
+  articleId: string,
+  factId: number | null,
+  sourceId: string,
+  discoveredAt: Date,
+  embedText: string,
+  origTitle: string,
+  queryVec: Int8Vector | null,
+  pub: { retired?: string[]; shown: PublishResult | null },
+): void {
+  if (pub.retired) {
+    for (const id of pub.retired) activeEditorialIndex.removeSelectedEntry(id);
+  }
+  if (pub.shown?.selected && pub.shown.visibility === "public") {
+    const publicText = reportText(pub.shown.publicTitle, pub.shown.publicSummary, origTitle);
+    activeEditorialIndex.upsertSelectedEntry({
+      articleId,
+      factId,
+      sourceId,
+      discoveredAtMs: discoveredAt.getTime(),
+      visibleAfterMs: pub.shown.visibleAfter ? pub.shown.visibleAfter.getTime() : Number.POSITIVE_INFINITY,
+      text: publicText,
+      // Only reuse `queryVec` when the final public copy (including any editorial override) matches `embedText`.
+      vec: publicText === embedText ? queryVec : null,
+    });
+  } else {
+    activeEditorialIndex.removeSelectedEntry(articleId);
+  }
 }
 
-// ---------------------------------------------------------------------------
-// Consolidation
-// ---------------------------------------------------------------------------
+// Entry: concurrent I/O (per-article lock) + Plane 4 serialization for selection candidates (~8% of traffic)
+// + short global critical section for index drift check & DB commit.
+// Lock order (strict, deadlock-free): articleLock -> selectionArbitrationLock -> editorialCommitLock.
 
-interface StoryRoot {
-  storyId: number;
-  at: Date;
-  /** The story started as a multi-topic digest: never merged. */
-  roundup: boolean;
-  report: ReportView;
-}
+const MAX_CONFLICT_RETRIES = 2;
+const articleLocks = new Map<string, Promise<void>>();
 
-/** A story's root (rootFactOf), when it started, and the report that stands for it. */
-async function storyRoot(storyId: number): Promise<StoryRoot | null> {
-  const [row] = await sql<{
-    subject: string | null; action: string | null; object: string | null; occurred_at: Date | null;
-    title: string; summary: string | null; source: string; first_party: boolean; at: Date; started_at: Date; roundup: boolean;
-  }[]>`
-    SELECT f.subject, f.action, f.object, f.occurred_at, p.title, p.summary, s.name AS source, p.first_party,
-           coalesce(p.published_at, p.discovered_at) AS at,
-           (SELECT min(coalesce(q.published_at, q.discovered_at)) FROM fact_articles z JOIN publications q ON q.article_id = z.article_id
-            WHERE z.fact_id = f.id AND z.role IN ('primary', 'report') AND ${trusted("z")}) AS started_at,
-           EXISTS (SELECT 1 FROM grouping_decisions d WHERE d.article_id = fa.article_id AND d.verdict = 'roundup') AS roundup
-    FROM facts f
-    JOIN fact_articles fa ON fa.fact_id = f.id AND fa.role IN ('primary', 'report') AND ${trusted("fa")}
-    JOIN publications p ON p.article_id = fa.article_id
-    JOIN sources s ON s.id = p.source_id
-    WHERE f.id = ${rootFactOf(storyId)}
-    ORDER BY (fa.role = 'primary') DESC, p.timeline_at ASC
-    LIMIT 1`;
-  if (!row) return null;
-  return {
-    storyId, at: row.started_at, roundup: row.roundup,
-    report: {
-      title: row.title, source: row.source, firstParty: row.first_party, at: row.at, summary: row.summary,
-      frame: { subject: row.subject, action: row.action, object: row.object, occurredAt: row.occurred_at ? row.occurred_at.toISOString().slice(0, 10) : null },
-    },
-  };
-}
-
-async function judgeStories(capability: "group" | "groupReview", a: StoryRoot, b: StoryRoot): Promise<{ relation: Relation; confidence: number; difference: string; receiptId: number }> {
-  const res = await chatJson({
-    model: await modelFor(capability), purpose: capability === "group" ? "group_story" : "group_story_review", subject: `story:${a.storyId}:${b.storyId}`,
-    promptVersion: RELATE_PROMPT_VERSION, system: PAIR_SYSTEM, user: pairUser(a.report, b.report), schema: PairSchema, temperature: 0, maxTokens: 400,
+function withArticleLock<T>(articleId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = articleLocks.get(articleId) ?? Promise.resolve();
+  const run = prev.then(fn);
+  const tail = run.then(() => {}, () => {});
+  articleLocks.set(articleId, tail);
+  void tail.finally(() => {
+    if (articleLocks.get(articleId) === tail) articleLocks.delete(articleId);
   });
-  return { relation: res.data.relation, confidence: res.data.confidence, difference: res.data.difference, receiptId: res.receiptId };
+  return run;
 }
 
-async function liveStory(id: number): Promise<number | null> {
-  let current = id;
-  for (let hops = 0; hops < 20; hops++) {
-    const [st] = await sql<{ merged_into: number | null }[]>`SELECT merged_into FROM stories WHERE id = ${current}`;
-    if (!st) return null;
-    if (st.merged_into === null) return current;
-    current = Number(st.merged_into);
-  }
-  return null;
+/** Serializes only selection candidates (`reader !== null`) across Plane 4 + commit so paid selection_value/echo LLM calls are never discarded by concurrent card drift. */
+let selectionArbitrationLock: Promise<void> = Promise.resolve();
+
+function withSelectionArbitrationLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = selectionArbitrationLock.then(fn);
+  selectionArbitrationLock = run.then(() => {}, () => {});
+  return run;
 }
 
-export interface Consolidation {
-  from: number;
-  into: number;
-  /** Both models see one story (in a dry run: would merge). */
-  merge: boolean;
-  first: Relation;
-  second: Relation | null;
-  fromTitle: string;
-  intoTitle: string;
-  difference: string;
+let editorialCommitLock: Promise<void> = Promise.resolve();
+
+function withEditorialCommitLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = editorialCommitLock.then(fn);
+  editorialCommitLock = run.then(() => {}, () => {});
+  return run;
 }
 
-/**
- * Stories a report is firmly tied to may be one story that grew two roots. Their roots are compared
- * directly, the earliest against each of the others, and a story merges into the earliest only when
- * the judge and then the review model both see one occurrence or a direct development: a report tied
- * to two different events (a comparison, a roundup) cannot fuse them on its own.
- */
-export async function consolidate(storyIds: number[], opts: { dryRun?: boolean } = {}): Promise<Consolidation[]> {
-  const live = new Set<number>();
-  for (const id of storyIds) {
-    const s = await liveStory(id);
-    if (s !== null) live.add(s);
-  }
-  if (live.size < 2) return [];
-  const roots = (await Promise.all([...live].map(storyRoot))).filter((r): r is StoryRoot => !!r && !r.roundup);
-  if (roots.length < 2) return [];
-  roots.sort((x, y) => x.at.getTime() - y.at.getTime() || x.storyId - y.storyId);
-  const [anchor, ...others] = roots as [StoryRoot, ...StoryRoot[]];
-  const out: Consolidation[] = [];
-  for (const other of others) {
-    const base = { from: other.storyId, into: anchor.storyId, fromTitle: other.report.title, intoTitle: anchor.report.title };
-    const first = await judgeStories("group", anchor, other);
-    await completeReceipt(sql, first.receiptId);
-    if (!firmlyTied(first.relation, first.confidence)) {
-      out.push({ ...base, merge: false, first: first.relation, second: null, difference: first.difference });
-      continue;
-    }
-    // The review model reads the pair the other way round.
-    const second = await judgeStories("groupReview", other, anchor);
-    await completeReceipt(sql, second.receiptId);
-    const merge = firmlyTied(second.relation, second.confidence, STORY_REVIEW_MIN_CONFIDENCE);
-    if (merge && !opts.dryRun) {
-      await mergeStoryInto(other.storyId, anchor.storyId, `同一事件（${first.relation}，复核 ${second.relation}）：${other.report.title}｜${anchor.report.title}`, "grouping");
-    }
-    out.push({ ...base, merge, first: first.relation, second: second.relation, difference: first.difference || second.difference });
-  }
-  return out;
-}
+/** Shares an in-flight embedding purchase across concurrent articles with identical text so neither hits ReceiptBusyError. */
+const inFlightEditorialEmbeds = new Map<string, Promise<Int8Vector | null>>();
 
-/** Reports that must tie two stories that stay apart before each lists the other as a related event. */
-const RELATED_MIN_REPORTS = 2;
-
-/** The story began with a multi-topic digest: it is neither merged nor linked. */
-const startedByRoundup = (story: ReturnType<typeof sql>) => sql`EXISTS (
-  SELECT 1 FROM fact_articles r JOIN grouping_decisions d ON d.article_id = r.article_id AND d.verdict = 'roundup'
-  WHERE r.fact_id = ${rootFactOf(story)})`;
-
-/**
- * Stories that stay apart although reports tie them (a reaction, a development of a later fact, a
- * comparison) list each other as related events: at least two reports decided in the recall window,
- * each firmly tied to a fact of the other story, none of them a roundup, neither story started by
- * one. A single tie is too often a stray answer about one candidate among many. Links are only
- * added; a merged story drops out where links are read.
- */
-export async function linkRelatedStories(): Promise<{ added: number }> {
-  const [row] = await sql<{ added: number }[]>`
-    WITH latest AS (
-      SELECT DISTINCT ON (article_id) article_id, verdict, candidates FROM grouping_decisions
-      WHERE created_at > now() - make_interval(days => ${RECALL_DAYS}) ORDER BY article_id, id DESC),
-    ties AS (
-      SELECT DISTINCT l.article_id, own.story_id AS a, other.story_id AS b
-      FROM latest l
-      JOIN fact_articles fa ON fa.article_id = l.article_id AND fa.role IN ('primary', 'report')
-      JOIN facts own ON own.id = fa.fact_id
-      CROSS JOIN LATERAL jsonb_array_elements(l.candidates) c
-      JOIN facts other ON other.id = (c->>'id')::bigint
-      WHERE l.verdict IN ('same-fact', 'same-url', 'new-fact-in-story', 'new-story')
-        AND c->>'relation' IN ('SAME_OCCURRENCE', 'SAME_STORY') AND (c->>'confidence')::numeric >= ${TIE_MIN_CONFIDENCE}
-        AND other.story_id <> own.story_id),
-    pairs AS (
-      SELECT least(a, b) AS x, greatest(a, b) AS y FROM ties GROUP BY 1, 2 HAVING count(DISTINCT article_id) >= ${RELATED_MIN_REPORTS}),
-    linked AS (
-      SELECT p.x, p.y FROM pairs p
-      JOIN stories sx ON sx.id = p.x AND sx.merged_into IS NULL
-      JOIN stories sy ON sy.id = p.y AND sy.merged_into IS NULL
-      WHERE NOT ${startedByRoundup(sql`p.x`)} AND NOT ${startedByRoundup(sql`p.y`)}),
-    added AS (
-      INSERT INTO story_links (story_id, other_id, relation)
-      SELECT x, y, 'related' FROM linked UNION ALL SELECT y, x, 'related' FROM linked
-      ON CONFLICT (story_id, other_id) DO NOTHING RETURNING 1)
-    SELECT count(*)::int AS added FROM added`;
-  return { added: row?.added ?? 0 };
-}
-
-// ---------------------------------------------------------------------------
-// Entry
-// ---------------------------------------------------------------------------
-
-export interface GroupResult {
-  verdict:
-    | "same-fact" | "same-url" | "new-fact-in-story" | "new-story" | "roundup" | "kept" | "standalone" | "manual" | "skipped"
-    | "signal" | "signal-native" | "signal-unmatched" | "historical";
-  factId?: number;
-  storyId?: number;
-  /** Stories compared because this report tied them together (see consolidate). */
-  consolidated?: Consolidation[];
-  consolidationError?: string;
-  /** Stories left without reports when this report moved: merged into its story, their public ids redirect. */
-  redirected?: number[];
-  /** Earlier discussion posts close to the fact this report founded, grouped again (rematchSignals). */
-  rematched?: number;
-  /** Earlier discussion posts replying to or quoting this post, grouped again (reclaimWaiting). */
-  reclaimed?: number;
-  reclaimError?: string;
-  rematchError?: string;
-}
-
-export interface GroupOptions {
-  /** Discussion evidence only (hot_signal sources): attach to a story, never create one. */
-  signalOnly?: boolean;
-  /** An explicit regroup: drop the automatic membership and decide again (manual decisions still win). A report waiting in regroup_pending is regrouped the same way. */
-  force?: boolean;
+function embedEditorialText(articleId: string, embedText: string): Promise<Int8Vector | null> {
+  const inflight = inFlightEditorialEmbeds.get(embedText);
+  if (inflight) return inflight;
+  const run = ensureInt8Embeddings([{ id: articleId, text: embedText }])
+    .then((vecs) => vecs.get(articleId) ?? null)
+    .finally(() => {
+      if (inFlightEditorialEmbeds.get(embedText) === run) inFlightEditorialEmbeds.delete(embedText);
+    });
+  inFlightEditorialEmbeds.set(embedText, run);
+  return run;
 }
 
 export async function groupArticle(articleId: string, opts: GroupOptions = {}): Promise<GroupResult> {
-  const result = await decide(articleId, opts);
-  // Decided under the current rules: the report is evidence for others again. A failed decision
-  // throws before this, so the report keeps waiting and the retry decides it again.
-  await sql`DELETE FROM regroup_pending WHERE article_id = ${articleId}`;
+  if (opts.signalOnly) {
+    return groupSignal(articleId, { regroup: opts.regroup, deferRematch: opts.deferRematch });
+  }
+  const { followUp, ...result } = await withArticleLock(articleId, () => runGroupArticle(articleId, opts));
+  if (followUp && !opts.deferRematch) Object.assign(result, await finishRematch(followUp));
   return result;
 }
 
-async function decide(articleId: string, opts: GroupOptions): Promise<GroupResult> {
+async function runGroupArticle(articleId: string, opts: GroupOptions): Promise<Decision> {
+  const input = await sql.begin(async (tx) => {
+    const [current] = await tx<{
+      revision: number;
+      grouping_status: string;
+      selection_adds_value: boolean | null;
+      participation_mode: string;
+    }[]>`
+      SELECT a.revision, a.grouping_status, a.selection_adds_value, s.participation_mode
+      FROM articles a JOIN sources s ON s.id = a.source_id
+      WHERE a.id = ${articleId} FOR UPDATE OF a`;
+    if (!current) return null;
+    if (current.participation_mode !== "editorial") return current;
+    await tx`UPDATE articles SET grouping_status = 'pending', grouped_at = NULL, grouping_error = NULL, grouping_receipt_id = NULL WHERE id = ${articleId}`;
+    // An unfinished decision on a previously selected article (revision, explicit regroup) withdraws its
+    // old public seat in this transaction. Brand-new ungrouped articles skip premature publication and
+    // publish once after grouping settles (failure catch below falls back to publishArticle).
+    if (current.grouping_status !== "complete") {
+      const [hasSelectedPub] = await tx`SELECT 1 FROM publications WHERE article_id = ${articleId} AND selected`;
+      if (hasSelectedPub) {
+        await publishArticleTx(tx, articleId);
+        activeEditorialIndex.removeSelectedEntry(articleId);
+      }
+    }
+    return current;
+  });
+  if (!input) return { verdict: "skipped" };
+  if (input.participation_mode !== "editorial") {
+    return groupSignal(articleId, { regroup: opts.regroup, deferRematch: opts.deferRematch });
+  }
+
+  const revision = input.revision;
+  const recheckSelection = input.grouping_status !== "complete" && input.selection_adds_value === null;
+
+  try {
+    return await decide(articleId, revision, recheckSelection, input.selection_adds_value, Boolean(opts.deferRematch));
+  } catch (error) {
+    // A late failed model call must not undo an editor's completed decision, or a fact already
+    // committed before an optional downstream operation failed. Shutdown, budget waits, transient
+    // contention, and an unbilled provider outage leave work pending for retry/sweep.
+    const kind = failureKind(error);
+    const waiting = shutdownSignal.signal.aborted || kind === "budget" || kind === "outage" || kind === "busy";
+    await sql`
+      UPDATE articles SET
+        grouping_status = ${waiting ? "pending" : "failed"},
+        grouped_at = NULL,
+        grouping_receipt_id = ${failedReceiptId(error)},
+        grouping_error = ${String(error).slice(0, 2000)}
+      WHERE id = ${articleId} AND revision = ${revision} AND grouping_status <> 'complete' AND ${!(error instanceof GroupingSupersededError)}`;
+    await publishArticle(articleId);
+    throw error;
+  }
+}
+
+/** An analysis that says the material cannot establish what the current news is: grouping confirms no fact for it. */
+export const unsupportedMaterial = (output: Record<string, any> | null | undefined): boolean => output?.scope === "unknown" && !output.fact;
+
+/** Plane 4 helper: resolves selection_adds_value + independent_echo with minimum paid calls. */
+async function resolvePlane4(
+  reader: Reader | null,
+  ownFactId: number | null,
+  queryView: ReportView,
+  queryVec: Int8Vector | null,
+  bodyText: string | null,
+  receipts: number[],
+  opts: { historical?: boolean; excludeFacts?: number[] } = {},
+): Promise<{ selection: SelectionValue; replaces?: { ids: string[]; title: string } }> {
+  if (!reader) {
+    return { selection: opts.historical ? { addsValue: true, reason: HISTORICAL_ARCHIVE_REASON } : NO_SELECTED_COVERAGE };
+  }
+
+  // Author echo account (e.g. X post): check author's independent article first before paying for selection_value.
+  if (independentOfEcho(reader.sourceId)) {
+    const echo = await checkIndependentEcho(reader, ownFactId, queryVec);
+    receipts.push(...echo.receipts);
+    if (echo.suppressedBy) {
+      return { selection: { addsValue: false, reason: alreadyOnCard(echo.suppressedBy.title) } };
+    }
+    const evaluated = await evaluateSelectionValue(reader, ownFactId, queryView, queryVec, bodyText, opts);
+    if (evaluated.receiptId !== null) receipts.push(evaluated.receiptId);
+    return { selection: evaluated.selection };
+  }
+
+  // Independent source (e.g. WeChat column): evaluate value first so a rejected article never pays for echo scans.
+  if (isIndependentSelectedSource(reader.sourceId)) {
+    const evaluated = await evaluateSelectionValue(reader, ownFactId, queryView, queryVec, bodyText, opts);
+    if (evaluated.receiptId !== null) receipts.push(evaluated.receiptId);
+    if (!evaluated.selection.addsValue) return { selection: evaluated.selection };
+    const echo = await checkIndependentEcho(reader, ownFactId, queryVec);
+    receipts.push(...echo.receipts);
+    return { selection: evaluated.selection, replaces: echo.replaces };
+  }
+
+  // Ordinary editorial source.
+  const evaluated = await evaluateSelectionValue(reader, ownFactId, queryView, queryVec, bodyText, opts);
+  if (evaluated.receiptId !== null) receipts.push(evaluated.receiptId);
+  return { selection: evaluated.selection };
+}
+
+async function decide(
+  articleId: string,
+  revision: number,
+  recheckSelection: boolean,
+  addedValue: boolean | null,
+  deferRematch: boolean,
+): Promise<Decision> {
   const [a] = await sql<ArticleRow[]>`
-    SELECT a.id, a.title, a.url, a.published_at, a.discovered_at, a.grouped_at, a.body_text, a.x_post, a.backfill,
-           s.id AS source_id, s.name AS source_name, s.signal_group_id, s.first_party, s.participation_mode,
-           EXISTS (SELECT 1 FROM regroup_pending rp WHERE rp.article_id = a.id) AS regroup_pending
+    SELECT a.id, a.revision, a.title, a.url, a.published_at, a.publication_time, a.discovered_at, a.grouped_at, a.body_text, a.x_post, a.backfill, a.processing_state,
+           s.id AS source_id, s.name AS source_name, s.signal_group_id, (s.tier = 'T1') AS first_party, s.participation_mode
     FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
+  if (a && a.revision !== revision) throw new GroupingSupersededError("Grouping input changed before it was read");
   if (!a) return { verdict: "skipped" };
+
   const observedAt = a.published_at ?? a.discovered_at;
   const source = { id: a.source_id, signal_group_id: a.signal_group_id };
 
-  // Manual decisions win over any model decision: a manual membership, or "keep standalone".
+  // Manual decisions always win over any model decision.
   const manual = await manualDecision(sql, articleId);
   if (manual) {
-    await markGrouped(articleId);
-    await publishArticle(articleId);
+    await sql.begin(async (tx) => {
+      await lockCurrentRevision(tx, articleId, a.revision);
+      await markGrouped(articleId, a.revision, { addsValue: true, reason: "人工确认的归属" }, tx);
+      await finalizePublicationTx(tx, articleId);
+    });
+    signalWaitingRing.remove(a.id);
     return { verdict: "manual", factId: manual.factId };
   }
-  const left = opts.force || a.regroup_pending ? await resetAutomatic(articleId) : [];
 
-  // History founds no event and adds no heat (isHistorical); a regroup takes it out of any it joined.
-  if (isHistorical(a)) {
-    await markGrouped(articleId);
-    await publishArticle(articleId);
-    return { verdict: "historical" };
+  const [an] = await sql<{
+    input_revision: number;
+    relevance: string | null;
+    title_zh: string | null;
+    summary_zh: string | null;
+    subjects: string[] | null;
+    output: Record<string, any> | null;
+    composite: boolean;
+  }[]>`
+    SELECT input_revision, relevance, title_zh, summary_zh, subjects, output, ${latestCompositeCondition(sql`${articleId}`)} AS composite
+    FROM analyses WHERE article_id = ${articleId} ORDER BY input_revision DESC, id DESC LIMIT 1`;
+  if (an && an.input_revision !== a.revision && a.participation_mode === "editorial") {
+    throw new GroupingSupersededError("Current material revision is still waiting for analysis");
   }
 
-  if (opts.signalOnly || a.participation_mode !== "editorial") return groupSignal(a, source, observedAt);
+  const composite = an?.composite === true;
+  const unsupported = unsupportedMaterial(an?.output);
+  const historical = isHistorical(a);
+  const left = composite || unsupported || historical
+    ? await sql.begin(async (tx) => {
+        await lockCurrentRevision(tx, articleId, a.revision);
+        return resetAutomatic(tx, articleId);
+      })
+    : [];
+  for (const sid of left) activeEditorialIndex.invalidateStory(sid);
 
-  const kept = await currentMembership(articleId);
-  if (kept) {
-    await markGrouped(articleId);
-    await publishArticle(articleId);
-    return { verdict: "kept", factId: kept.factId, storyId: kept.storyId };
-  }
-
-  const [an] = await sql<{ relevance: string | null; title_zh: string | null; summary_zh: string | null; output: Record<string, any> | null }[]>`
-    SELECT relevance, title_zh, summary_zh, output FROM analyses WHERE article_id = ${articleId} ORDER BY input_revision DESC, id DESC LIMIT 1`;
+  const reader = a.participation_mode === "editorial" ? await readerOf(articleId) : null;
   const frame = (an?.output?.fact ?? null) as Record<string, any> | null;
-  if (!an || an.relevance !== "pass") {
-    await markGrouped(articleId);
-    await publishArticle(articleId);
-    return { verdict: "standalone" };
-  }
-  const title = an.title_zh || a.title;
-  const query: ReportView = {
-    title, source: a.source_name, firstParty: a.first_party, at: observedAt, summary: an.summary_zh,
+  const title = an?.title_zh || a.title;
+  const rawConditions = Array.isArray(frame?.conditions)
+    ? frame.conditions.map((c: { text?: string }) => c.text).filter(Boolean).join("；") || null
+    : null;
+  const queryView: ReportView = {
+    title,
+    source: a.source_name,
+    firstParty: a.first_party,
+    at: a.published_at,
+    publicationTime: a.publication_time,
+    summary: an?.summary_zh ?? null,
+    conditions: rawConditions,
+    scope: composite ? "composite" : an?.output?.scope === "single" ? "single" : "unknown",
     frame: frame ? { subject: frame.subject, action: frame.action, object: frame.object, occurredAt: frame.occurredAt } : null,
   };
-  const newTitle = String(frame?.title || title).slice(0, 60);
+  const embedText = reportText(title, an?.summary_zh ?? null, a.title);
 
-  const { sameUrl, referenced } = await relatedPosts(a);
-  let verdict: GroupResult["verdict"] = "new-story";
-  let factId: number | null = null;
-  let storyId: number | null = null;
-  let cands: CandidateView[] = [];
-  let verdicts = new Map<number, Verdict>();
+  // History founds no event and adds no heat; selected historical items still face Plane 4 anti-dup.
+  // Pass queryVec=null so recallSelectedBackground/recallCards short-circuit at ¥0 when no candidate cards exist.
+  if (historical) {
+    const receipts: number[] = [];
+    const commitHistorical = async (selection: SelectionValue, replaces?: { ids: string[]; title: string }) => {
+      const pub = await sql.begin(async (tx) => {
+        await lockCurrentRevision(tx, articleId, a.revision);
+        await markGrouped(articleId, a.revision, selection, tx);
+        for (const rid of receipts) await completeReceipt(tx, rid);
+        return finalizePublicationTx(tx, articleId, replaces);
+      });
+      syncSelectedIndexAfterCommit(articleId, null, a.source_id, a.discovered_at, embedText, a.title, null, pub);
+      return pub.retired;
+    };
+    if (!reader) {
+      const { selection, replaces } = await resolvePlane4(null, null, queryView, null, a.body_text, receipts, { historical: true });
+      const retired = await commitHistorical(selection, replaces);
+      return { verdict: "historical", ...(retired ? { retired } : {}) };
+    }
+    const retired = await withSelectionArbitrationLock(async () => {
+      await activeEditorialIndex.ensureLoaded();
+      const { selection, replaces } = await resolvePlane4(reader, null, queryView, null, a.body_text, receipts, { historical: true });
+      return withEditorialCommitLock(() => commitHistorical(selection, replaces));
+    });
+    return { verdict: "historical", ...(retired ? { retired } : {}) };
+  }
+
+  // Explicitly insufficient or failed-relevance material supplies no event identity.
+  if (unsupported) {
+    await sql.begin(async (tx) => {
+      await lockCurrentRevision(tx, articleId, a.revision);
+      await markGrouped(articleId, a.revision, { addsValue: false, reason: "材料不足以确认当前消息" }, tx);
+      await finalizePublicationTx(tx, articleId);
+    });
+    activeEditorialIndex.removeSelectedEntry(articleId);
+    return { verdict: "standalone" };
+  }
+  if (!an || an.relevance !== "pass") {
+    await sql.begin(async (tx) => {
+      await lockCurrentRevision(tx, articleId, a.revision);
+      await markGrouped(articleId, a.revision, { addsValue: false, reason: "未通过内容分析" }, tx);
+      await finalizePublicationTx(tx, articleId);
+    });
+    activeEditorialIndex.removeSelectedEntry(articleId);
+    return { verdict: "standalone" };
+  }
+
+  // Established membership: revisions keep their fact and only recheck Plane 4 when materially changed.
+  const kept = !composite ? await currentMembership(articleId) : null;
+  if (kept) {
+    if (!recheckSelection) {
+      const runKept = async () => {
+        const receipts: number[] = [];
+        let replaces: { ids: string[]; title: string } | undefined;
+        if (reader && isIndependentSelectedSource(a.source_id) && addedValue !== false) {
+          const echo = await checkIndependentEcho(reader, kept.factId);
+          receipts.push(...echo.receipts);
+          replaces = echo.replaces;
+        }
+        return withEditorialCommitLock(async () => {
+          const res = await sql.begin(async (tx) => {
+            await lockCurrentRevision(tx, articleId, a.revision);
+            await markGrouped(articleId, a.revision, undefined, tx);
+            await syncArticleEventCopyTx(tx, articleId);
+            for (const rid of receipts) await completeReceipt(tx, rid);
+            return finalizePublicationTx(tx, articleId, replaces);
+          });
+          syncSelectedIndexAfterCommit(articleId, kept.factId, a.source_id, a.discovered_at, embedText, a.title, null, res);
+          return res;
+        });
+      };
+      const pub = reader
+        ? await withSelectionArbitrationLock(runKept)
+        : await runKept();
+      return { verdict: "kept", factId: kept.factId, storyId: kept.storyId, ...(pub.retired ? { retired: pub.retired } : {}) };
+    }
+
+    // Non-selected kept revisions short-circuit immediately without LLM/embedding calls.
+    if (!reader) {
+      await sql.begin(async (tx) => {
+        await lockCurrentRevision(tx, articleId, a.revision);
+        await markGrouped(articleId, a.revision, NO_SELECTED_COVERAGE, tx);
+        await syncArticleEventCopyTx(tx, articleId);
+        await finalizePublicationTx(tx, articleId);
+      });
+      activeEditorialIndex.removeSelectedEntry(articleId);
+      return { verdict: "kept", factId: kept.factId, storyId: kept.storyId };
+    }
+
+    // Selected kept revision: re-evaluate Plane 4 once under selection lock (factHasCard / empty-pool short-circuit at ¥0).
+    const receipts: number[] = [];
+    const commitKept = async (selection: SelectionValue, replaces?: { ids: string[]; title: string }) => {
+      const committed = await sql.begin(async (tx) => {
+        await lockCurrentRevision(tx, articleId, a.revision);
+        const lateManual = await manualDecision(tx, articleId);
+        await markGrouped(articleId, a.revision, lateManual ? { addsValue: true, reason: "人工确认的归属" } : selection, tx);
+        if (!lateManual) {
+          await recordDecision(tx, articleId, kept.factId, kept.storyId, "kept", [], receipts[0] ?? null);
+        }
+        await syncArticleEventCopyTx(tx, articleId);
+        for (const rid of receipts) await completeReceipt(tx, rid);
+        const pub = await finalizePublicationTx(tx, articleId, lateManual ? undefined : replaces);
+        return { lateManual, pub };
+      });
+      syncSelectedIndexAfterCommit(articleId, kept.factId, a.source_id, a.discovered_at, embedText, a.title, null, committed.pub);
+      return committed;
+    };
+    const committed = await withSelectionArbitrationLock(async () => {
+      await activeEditorialIndex.ensureLoaded();
+      const { selection, replaces } = await resolvePlane4(reader, kept.factId, queryView, null, a.body_text, receipts);
+      return withEditorialCommitLock(() => commitKept(selection, replaces));
+    });
+    return committed.lateManual
+      ? { verdict: "manual", factId: committed.lateManual.factId }
+      : { verdict: "kept", factId: kept.factId, storyId: kept.storyId, ...(committed.pub.retired ? { retired: committed.pub.retired } : {}) };
+  }
+
+  // Extract canonical signature and compute 256d INT8 embedding concurrently (outside commit lock).
+  const sig = extractSignature({
+    id: a.id,
+    title: a.title,
+    titleZh: an.title_zh,
+    summaryZh: an.summary_zh,
+    bodyHead: a.body_text ? safeSliceCodePoints(a.body_text, 300) : null,
+    url: a.url,
+    sourceId: a.source_id,
+    sourceName: a.source_name,
+    firstParty: a.first_party,
+    scope: composite ? "composite" : an.output?.scope ?? "unknown",
+    subjects: an.subjects ?? null,
+    factFrame: queryView.frame,
+    publishedAt: a.published_at,
+    discoveredAt: a.discovered_at,
+    publicationTime: a.publication_time,
+    xPost: a.x_post ? { tweetId: a.x_post.tweetId, replyTo: a.x_post.replyTo, quotedTweetId: quotedTweetId(a.x_post) } : null,
+  });
+
+  let queryVec: Int8Vector | null = null;
+  if (embeddingsAvailable()) {
+    try {
+      queryVec = await embedEditorialText(articleId, embedText);
+    } catch (error) {
+      if (reader || !isOutageLike(error)) throw error;
+      queryVec = null;
+    }
+  }
+
+  await activeEditorialIndex.ensureLoaded();
+
   const receipts: number[] = [];
 
-  if (sameUrl) {
-    verdict = "same-url";
-    factId = sameUrl.fact_id;
-    storyId = sameUrl.story_id;
-  } else {
-    try {
-      cands = await candidateViews(await recallFacts(articleId, reportText(title, an.summary_zh), RECALL_MIN_COSINE, RECALL_TOP_FACTS, referenced));
-      if (cands.length) {
-        const judged = await judgeBatch(articleId, query, cands);
-        verdicts = judged.verdicts;
-        receipts.push(judged.receiptId);
-        for (const pick of sameOccurrence(cands, verdicts)) {
-          if (pick.score >= CONFIRM_BELOW_COSINE) {
-            factId = pick.factId;
-            break;
-          }
-          const review = await confirmMerge(articleId, query, pick);
-          receipts.push(review.receiptId);
-          if (review.relation === "SAME_OCCURRENCE") {
-            factId = pick.factId;
-            break;
-          }
-          if (review.relation === "SAME_STORY" && pick.storyRoot) {
-            storyId = pick.storyId;
-            break;
-          }
-        }
-        if (factId) {
-          verdict = "same-fact";
-          storyId = cands.find((c) => c.factId === factId)!.storyId;
-        } else if (storyId) {
-          verdict = "new-fact-in-story";
-        } else {
-          const dev = storyForDevelopment(cands, verdicts);
-          if (dev) {
-            verdict = "new-fact-in-story";
-            storyId = dev.storyId;
-          } else if (looksLikeRoundup(cands, verdicts)) verdict = "roundup";
+  // Composite (multi-topic roundup): never founds or joins a fact/story; only records mention links and runs Plane 4.
+  if (composite) {
+    const recalled = activeEditorialIndex.recallFactCandidates(sig, queryVec, 8);
+    let cands: CandidateView[] = [];
+    let verdicts = new Map<number, Verdict>();
+    if (recalled.length > 0) {
+      cands = await candidateViews(
+        recalled.slice(0, 5).map((f) => ({ factId: f.factId, storyId: f.storyId, factTitle: f.factTitle, score: 0.8 })),
+      );
+      if (cands.length > 0) {
+        try {
+          const judged = await judgeGray(articleId, queryView, cands, "fact");
+          verdicts = judged.verdicts;
+          receipts.push(judged.receiptId);
+        } catch (error) {
+          if (reader || !isOutageLike(error)) throw error;
         }
       }
-    } catch (error) {
-      // A failed identity call must not block publication: the report stays standalone for now.
-      await markGrouped(articleId);
-      await publishArticle(articleId);
-      throw error;
     }
+    const commitComposite = async (selection: SelectionValue, replaces?: { ids: string[]; title: string }) => {
+      const committed = await sql.begin(async (tx) => {
+        await lockCurrentRevision(tx, articleId, a.revision);
+        const lateManual = await manualDecision(tx, articleId);
+        if (lateManual) {
+          await markGrouped(articleId, a.revision, { addsValue: true, reason: "人工确认的归属" }, tx);
+          for (const rid of receipts) await completeReceipt(tx, rid);
+          const pub = await finalizePublicationTx(tx, articleId);
+          return { lateManual, pub };
+        }
+        for (const c of cands) {
+          const v = verdicts.get(c.factId);
+          if (v && v.relation !== "UNRELATED" && v.confidence >= TIE_MIN_CONFIDENCE) {
+            await tx`INSERT INTO fact_articles (fact_id, article_id, role, created_at) VALUES (${c.factId}, ${articleId}, 'mention', ${observedAt})
+                     ON CONFLICT (fact_id, article_id) DO NOTHING`;
+          }
+        }
+        await recordDecision(
+          tx,
+          articleId,
+          null,
+          null,
+          "roundup",
+          cands.map((c) => ({ id: c.factId, score: round3(c.score), ...verdicts.get(c.factId) })),
+          receipts[0] ?? null,
+        );
+        await markGrouped(articleId, a.revision, selection, tx);
+        for (const rid of receipts) await completeReceipt(tx, rid);
+        const pub = await finalizePublicationTx(tx, articleId, replaces);
+        return { lateManual: null, pub };
+      });
+      syncSelectedIndexAfterCommit(articleId, null, a.source_id, a.discovered_at, embedText, a.title, queryVec, committed.pub);
+      return committed;
+    };
+
+    const runCompositePlane4 = async () => {
+      const { selection, replaces } = await resolvePlane4(reader, null, queryView, queryVec, a.body_text, receipts);
+      return withEditorialCommitLock(() => commitComposite(selection, replaces));
+    };
+    const committed = reader
+      ? await withSelectionArbitrationLock(runCompositePlane4)
+      : await runCompositePlane4();
+    for (const id of left) await enqueue(QUEUES.digest, { storyId: id }, { singletonKey: `story:${id}` });
+    return committed.lateManual
+      ? { verdict: "manual", factId: committed.lateManual.factId }
+      : { verdict: "roundup", ...(committed.pub.retired ? { retired: committed.pub.retired } : {}) };
   }
 
-  const decisionCandidates: DecisionCandidate[] = cands.map((c) => ({
-    id: c.factId, score: Math.round(c.score * 1000) / 1000, relation: verdicts.get(c.factId)?.relation, confidence: verdicts.get(c.factId)?.confidence,
-  }));
-  if (sameUrl) decisionCandidates.push({ id: sameUrl.fact_id, score: 1, relation: "SAME_OCCURRENCE", confidence: 1 });
+  // Single editorial report:
+  // - Non-selected (`reader === null`, ~92%): concurrent gray LLM + short commit lock with incremental verdict caching.
+  // - Selection candidates (`reader !== null`, ~8%): embedding HTTP already ran concurrently; post-embedding match +
+  //   Plane 4 + commit serialize under `withSelectionArbitrationLock` so Plane 4 LLM is never paid twice or overturned.
+  const newTitle = collapseWhitespace(String(frame?.title ?? "")) || collapseWhitespace(title);
 
-  // Written under the article's row lock after reading the manual state again: a detach or other
-  // manual decision made while the model was answering wins (detachFromFact takes the same lock).
-  const written = await sql.begin(async (tx) => {
-    await tx`SELECT 1 FROM articles WHERE id = ${articleId} FOR UPDATE`;
-    const late = await manualDecision(tx, articleId);
-    if (late) {
-      await tx`UPDATE articles SET grouped_at = coalesce(grouped_at, now()) WHERE id = ${articleId}`;
-      return { manual: late, factId: null, storyId: null };
-    }
-    const story = storyId ?? (await createStory(tx, newTitle, observedAt));
-    const fact = factId ?? (await createFact(tx, story, newTitle, frame, observedAt));
-    const [hasPrimary] = await tx<{ n: number }[]>`SELECT count(*) AS n FROM fact_articles WHERE fact_id = ${fact} AND role = 'primary'`;
-    const role = a.first_party && Number(hasPrimary?.n ?? 0) === 0 ? "primary" : "report";
-    await tx`INSERT INTO fact_articles (fact_id, article_id, role, created_at) VALUES (${fact}, ${articleId}, ${role}, ${observedAt}) ON CONFLICT (fact_id, article_id) DO NOTHING`;
-    await recordSignal(tx, story, articleId, source, "editorial", observedAt);
-    await recordDecision(tx, articleId, fact, story, verdict, decisionCandidates, receipts[0] ?? null);
-    await tx`UPDATE articles SET grouped_at = coalesce(grouped_at, now()) WHERE id = ${articleId}`;
-    return { manual: null, factId: fact, storyId: story };
-  });
-  for (const id of receipts) await completeReceipt(sql, id);
-  await publishArticle(articleId);
-  if (written.manual) return { verdict: "manual", factId: written.manual.factId };
-  const result: GroupResult = { verdict, factId: written.factId!, storyId: written.storyId! };
+  interface SingleMatch {
+    verdict: GroupResult["verdict"];
+    factId: number | null;
+    storyId: number | null;
+    decisionCandidates: DecisionCandidate[];
+    fromGrayFact?: boolean;
+  }
+  type SingleEvaluation = SingleMatch & {
+    selection: SelectionValue;
+    replaces?: { ids: string[]; title: string };
+  };
 
-  // Other stories this report is firmly tied to: one story may have grown two roots. Best effort:
-  // the report's own decision is written; a failed comparison is reported in the job's result.
-  const tied = new Set<number>([written.storyId!]);
-  for (const c of cands) if (firmlyTied(verdicts.get(c.factId)?.relation, verdicts.get(c.factId)?.confidence)) tied.add(c.storyId);
-  if (tied.size > 1) {
-    try {
-      result.consolidated = await consolidate([...tied]);
-      result.storyId = (await liveStory(written.storyId!)) ?? written.storyId!;
-    } catch (error) {
-      result.consolidationError = String(error).slice(0, 300);
+  // Per-article verdict caches preserve every paid gray-zone LLM answer across incremental retries
+  // so no previously judged candidate is ever billed twice; `blockedFactIds` holds facts whose
+  // mid-flight evidence became incompatible under complete-link conflict checks.
+  const cachedFactVerdicts = new Map<number, Verdict>();
+  const cachedStoryVerdicts = new Map<number, Verdict>();
+  const blockedFactIds = new Set<number>();
+
+  const matchSingle = async (): Promise<SingleMatch> => {
+    const { sameUrl, referenced } = await relatedPosts(a);
+    let verdict: GroupResult["verdict"] = "new-story";
+    let factId: number | null = null;
+    let storyId: number | null = null;
+    let fromGrayFact = false;
+    const decisionCandidates: DecisionCandidate[] = [];
+
+    if (sameUrl) {
+      verdict = "same-url";
+      factId = Number(sameUrl.fact_id);
+      storyId = Number(sameUrl.story_id);
+      decisionCandidates.push({ id: factId, score: 1, relation: "SAME_OCCURRENCE", confidence: 1 });
+    } else {
+      const recalledFacts = activeEditorialIndex
+        .recallFactCandidates(sig, queryVec, 24)
+        .filter((f) => !blockedFactIds.has(f.factId));
+      const seenFactIds = new Set(recalledFacts.map((f) => f.factId));
+      for (const ref of referenced) {
+        const fid = Number(ref.fact_id);
+        if (!seenFactIds.has(fid) && !blockedFactIds.has(fid)) {
+          const indexed = activeEditorialIndex.getFact(fid);
+          if (indexed) {
+            recalledFacts.push(indexed);
+            seenFactIds.add(fid);
+          }
+        }
+      }
+
+      const factPlan = evaluateFactAttach(sig, queryVec, recalledFacts);
+      const judgedFactIds = new Set<number>();
+      const judgedStoryIds = new Set<number>();
+
+      if (factPlan.kind === "AUTO_MERGE" && factPlan.mergeFactIds.length > 0) {
+        // Pick canonical surviving target fact: prefer an already-selected fact, else lowest factId (monotonic).
+        const byId = new Map(recalledFacts.map((f) => [f.factId, f]));
+        const targets = factPlan.mergeFactIds
+          .map((id) => byId.get(id))
+          .filter((f): f is IndexedFact => !!f);
+        targets.sort((x, y) => Number(y.selected) - Number(x.selected) || x.factId - y.factId);
+        const primary = targets[0]!;
+        factId = primary.factId;
+        storyId = primary.storyId;
+        verdict = "same-fact";
+
+        for (const s of factPlan.scored.slice(0, 6)) {
+          decisionCandidates.push({
+            id: s.factId,
+            score: round3(s.cos || s.sim),
+            ...(s.factId === factId ? { relation: "SAME_OCCURRENCE", confidence: 1 } : {}),
+          });
+        }
+      } else if (factPlan.kind === "GRAY_FACT" && factPlan.grayCandidates.length > 0) {
+        const cands = await candidateViews(
+          factPlan.grayCandidates.map((g) => ({
+            factId: g.factId,
+            storyId: g.storyId,
+            factTitle: activeEditorialIndex.getFact(g.factId)?.factTitle ?? "",
+            score: g.cos || g.sim,
+          })),
+        );
+        if (cands.length > 0) {
+          const uncached = cands.filter((c) => !cachedFactVerdicts.has(c.factId));
+          if (uncached.length > 0) {
+            try {
+              const judged = await judgeGray(articleId, queryView, uncached, "fact");
+              receipts.push(judged.receiptId);
+              for (const [fid, v] of judged.verdicts) cachedFactVerdicts.set(fid, v);
+            } catch (error) {
+              // 6h outage degradation: non-selected /all degrades to conservative 0%-HardFP deterministic;
+              // selection candidates MUST stay pending until a provider returns.
+              if (reader || !isOutageLike(error)) throw error;
+            }
+          }
+          const verdicts = new Map<number, Verdict>();
+          for (const c of cands) {
+            const v = cachedFactVerdicts.get(c.factId);
+            if (v) verdicts.set(c.factId, v);
+          }
+          if (verdicts.size > 0) {
+            for (const c of cands) {
+              const v = verdicts.get(c.factId);
+              if (!v) continue;
+              judgedFactIds.add(c.factId);
+              decisionCandidates.push({
+                id: c.factId,
+                score: round3(c.score),
+                relation: v.relation,
+                confidence: v.confidence,
+              });
+              const core = activeEditorialIndex.getStoryCore(c.storyId);
+              if (!core || core.factId === c.factId) judgedStoryIds.add(c.storyId);
+            }
+
+            const occ = sameOccurrence(cands, verdicts).find(
+              (c) => (verdicts.get(c.factId)?.confidence ?? 0) >= GRAY_SAME_OCC_MIN_CONF,
+            );
+            if (occ) {
+              const targetFact = activeEditorialIndex.getFact(occ.factId);
+              const compat = targetFact ? completeLinkFactCompatible(sig, targetFact) : null;
+              // Guardrail #3b: GRAY_FACT explicitly allows LLM-confirmed DIFF_OCC recovery within fact span,
+              // while still refusing HARD_D / HARD_M if concurrent evidence arrived during judgeGray.
+              if (targetFact && compat && compat.worstLevel !== "HARD_D" && compat.worstLevel !== "HARD_M" && withinFactSpan(sig, targetFact)) {
+                factId = occ.factId;
+                storyId = occ.storyId;
+                verdict = "same-fact";
+                fromGrayFact = true;
+              } else {
+                storyId = occ.storyId;
+                verdict = "new-fact-in-story";
+              }
+            } else {
+              const dev = storyForDevelopment(cands, verdicts, GRAY_SAME_STORY_MIN_CONF);
+              if (dev) {
+                storyId = dev.storyId;
+                verdict = "new-fact-in-story";
+              }
+            }
+          }
+        }
+      }
+
+      // Story Core Launch Anchor attachment (bounded star-graph, zero multi-hop chaining).
+      if (factId === null && storyId === null) {
+        const storyCores = activeEditorialIndex
+          .recallStoryCores(sig, queryVec, 16)
+          .filter((core) => !judgedStoryIds.has(core.storyId) && !judgedFactIds.has(core.factId));
+        // Include X reply/quote referenced story cores if not yet evaluated.
+        const seenStories = new Set(storyCores.map((c) => c.storyId));
+        for (const ref of referenced) {
+          const sid = Number(ref.story_id);
+          if (!seenStories.has(sid) && !judgedStoryIds.has(sid)) {
+            const core = activeEditorialIndex.getStoryCore(sid);
+            if (core) {
+              storyCores.push(core);
+              seenStories.add(sid);
+            }
+          }
+        }
+
+        const storyPlan = evaluateStoryAttach(sig, queryVec, storyCores);
+        if (storyPlan.kind === "ATTACH_STORY" && storyPlan.storyId !== undefined) {
+          verdict = "new-fact-in-story";
+          storyId = storyPlan.storyId;
+          if (storyPlan.coreFactId !== undefined) {
+            decisionCandidates.push({ id: storyPlan.coreFactId, score: 1, relation: "SAME_STORY", confidence: 1 });
+          }
+        } else if (storyPlan.kind === "GRAY_STORY" && storyPlan.grayCandidates.length > 0) {
+          const coreCands = await candidateViews(
+            storyPlan.grayCandidates.map((g) => ({
+              factId: g.coreFactId,
+              storyId: g.storyId,
+              factTitle: activeEditorialIndex.getFact(g.coreFactId)?.factTitle ?? "",
+              score: g.cos || g.sim,
+            })),
+          );
+          if (coreCands.length > 0) {
+            const uncached = coreCands.filter((c) => !cachedStoryVerdicts.has(c.factId));
+            if (uncached.length > 0) {
+              try {
+                const judged = await judgeGray(articleId, queryView, uncached, "story");
+                receipts.push(judged.receiptId);
+                for (const [fid, v] of judged.verdicts) cachedStoryVerdicts.set(fid, v);
+              } catch (error) {
+                if (reader || !isOutageLike(error)) throw error;
+              }
+            }
+            const verdicts = new Map<number, Verdict>();
+            for (const c of coreCands) {
+              const v = cachedStoryVerdicts.get(c.factId);
+              if (v) verdicts.set(c.factId, v);
+            }
+            if (verdicts.size > 0) {
+              for (const c of coreCands) {
+                const v = verdicts.get(c.factId);
+                if (!v) continue;
+                decisionCandidates.push({
+                  id: c.factId,
+                  score: round3(c.score),
+                  relation: v.relation,
+                  confidence: v.confidence,
+                });
+              }
+              // If gray story LLM found a confident SAME_OCCURRENCE on a conflict-free core, merge into its fact;
+              // otherwise accept confident SAME_STORY (>= 0.82) as a new fact in that story.
+              const occ = sameOccurrence(coreCands, verdicts).find(
+                (c) => (verdicts.get(c.factId)?.confidence ?? 0) >= GRAY_SAME_STORY_MIN_CONF,
+              );
+              if (occ) {
+                const core = activeEditorialIndex.getFact(occ.factId);
+                const compatible = Boolean(core && !blockedFactIds.has(occ.factId) && completeLinkFactCompatible(sig, core).ok);
+                if (compatible) {
+                  factId = occ.factId;
+                  storyId = occ.storyId;
+                  verdict = "same-fact";
+                } else {
+                  storyId = occ.storyId;
+                  verdict = "new-fact-in-story";
+                }
+              } else {
+                const dev = coreCands
+                  .filter((c) => {
+                    const v = verdicts.get(c.factId);
+                    return (developmentAnchor(c) || activeEditorialIndex.getStoryCore(c.storyId)?.factId === c.factId)
+                      && v?.relation === "SAME_STORY"
+                      && v.confidence >= GRAY_SAME_STORY_MIN_CONF;
+                  })
+                  .sort((x, y) => (verdicts.get(y.factId)!.confidence - verdicts.get(x.factId)!.confidence) || (y.score - x.score))[0];
+                if (dev) {
+                  storyId = dev.storyId;
+                  verdict = "new-fact-in-story";
+                }
+              }
+            }
+          }
+        }
+      }
     }
-  }
-  const redirected = await redirectEmptiedStories(articleId, left, result.storyId!);
-  if (redirected.length) result.redirected = redirected;
-  // Discussion posts that reply to or quote this post and came first now have its story, whichever
-  // fact it joined (the posts waiting on an original wake when the original arrives).
-  if (a.x_post?.tweetId) {
-    try {
-      result.reclaimed = await reclaimWaiting(a.x_post.tweetId);
-    } catch (error) {
-      result.reclaimError = String(error).slice(0, 300);
+
+    return { verdict, factId, storyId, decisionCandidates, fromGrayFact };
+  };
+
+  /** Commits the evaluated single-report grouping inside `withEditorialCommitLock` and updates in-memory index. */
+  const commitSingleLocked = async (ev: SingleEvaluation): Promise<Decision> => {
+    let { verdict, factId, storyId } = ev;
+    const { decisionCandidates, selection, replaces } = ev;
+
+    // Predict post-commit evidenceVersion so deferred rematch enqueues atomically inside the commit tx.
+    const existingTargetFact = factId !== null ? activeEditorialIndex.getFact(factId) : undefined;
+    const predictedEvidenceVersion = !existingTargetFact
+      ? 1
+      : existingTargetFact.evidenceVersion
+        + ((!existingTargetFact.hasFirstParty && sig.firstParty)
+            || (!!sig.sourceId && !existingTargetFact.repSigs.some((s) => s.sourceId === sig.sourceId))
+          ? 1
+          : 0);
+
+    // Atomic write under the article's row lock: membership, heat, decision, markGrouped, receipts,
+    // public projection, echo retirement, and deferred rematch all commit or roll back together.
+    const written = await sql.begin(async (tx) => {
+      await lockCurrentRevision(tx, articleId, a.revision);
+      const lateManual = await manualDecision(tx, articleId);
+      if (lateManual) {
+        await markGrouped(articleId, a.revision, { addsValue: true, reason: "人工确认的归属" }, tx);
+        for (const id of receipts) await completeReceipt(tx, id);
+        const pub = await finalizePublicationTx(tx, articleId);
+        return { manual: lateManual, factId: null, storyId: null, pub, followUp: undefined };
+      }
+      if (storyId !== null) {
+        const [current] = await tx`SELECT id FROM stories WHERE id = ${storyId} AND merged_into IS NULL FOR UPDATE`;
+        if (!current) throw new Error("Grouping target changed; retry against the current story");
+      }
+      let resolvedFactId = factId;
+      if (resolvedFactId !== null && verdict === "same-fact") {
+        // Ensure the target fact still holds live report evidence (prevents late LLM writeback into an emptied fact).
+        const [liveFact] = await tx`
+          SELECT 1 FROM fact_articles fa
+          LEFT JOIN publications p ON p.article_id = fa.article_id
+          WHERE fa.fact_id = ${resolvedFactId} AND fa.role IN ('primary', 'report')
+            AND p.visibility IS DISTINCT FROM 'withdrawn'
+          LIMIT 1`;
+        if (!liveFact) {
+          resolvedFactId = null;
+          verdict = "new-fact-in-story";
+        }
+      }
+      const reportContext = [a.title, an.title_zh, an.summary_zh].filter(Boolean).join("\n");
+      const story = storyId ?? (await createStory(tx, newTitle, observedAt, reportContext));
+      const fact = resolvedFactId ?? (await createFact(tx, story, newTitle, frame, observedAt, reportContext));
+      const [hasPrimary] = await tx<{ n: number }[]>`SELECT count(*) AS n FROM fact_articles WHERE fact_id = ${fact} AND role = 'primary'`;
+      const role = a.first_party && Number(hasPrimary?.n ?? 0) === 0 ? "primary" : "report";
+      const suppressEvidence = Boolean(an?.output?.suppressOriginal);
+      const evidence = suppressEvidence
+        ? null
+        : [frame?.evidence, ...(Array.isArray(frame?.conditions) ? frame.conditions.map((c: { quote?: string }) => c.quote) : [])]
+            .filter((x): x is string => typeof x === "string" && !!x)
+            .join("\n") || null;
+      await tx`
+        INSERT INTO fact_articles (fact_id, article_id, role, evidence, created_at)
+        VALUES (${fact}, ${articleId}, ${role}, ${evidence}, ${observedAt})
+        ON CONFLICT (fact_id, article_id) DO NOTHING`;
+      await recordSignal(tx, story, articleId, source, "editorial", observedAt);
+      await recordDecision(tx, articleId, fact, story, verdict, decisionCandidates, receipts[0] ?? null);
+      await markGrouped(articleId, a.revision, selection, tx);
+      for (const id of receipts) await completeReceipt(tx, id);
+      const followUp: RematchTask = {
+        articleId,
+        factId: fact,
+        storyId: story,
+        evidenceVersion: predictedEvidenceVersion,
+        text: embedText,
+        minScore: THRESHOLDS.signalMinCos,
+        tweetId: a.x_post?.tweetId ?? undefined,
+      };
+      const pub = await finalizePublicationTx(tx, articleId, replaces, { defer: deferRematch, task: followUp });
+      return { manual: null, factId: fact, storyId: story, pub, followUp };
+    });
+
+    if (written.manual) {
+      syncSelectedIndexAfterCommit(articleId, written.manual.factId ?? null, a.source_id, a.discovered_at, embedText, a.title, queryVec, written.pub);
+      return { verdict: "manual", factId: written.manual.factId };
     }
-  }
-  // A new fact may be what discussion posts of the last hours were about before any report came.
-  if (verdict === "new-story" || verdict === "new-fact-in-story") {
-    try {
-      result.rematched = await rematchSignals(articleId, reportText(title, an.summary_zh));
-    } catch (error) {
-      result.rematchError = String(error).slice(0, 300);
+
+    // Update in-memory ActiveEditorialIndex + 60d selected pool atomically inside the commit lock
+    // so the very next concurrent commit immediately observes this fact and card.
+    activeEditorialIndex.upsertMember(written.factId!, written.storyId!, sig, queryVec, {
+      factTitle: newTitle,
+      selected: Boolean(written.pub.shown?.selected && written.pub.shown.visibility === "public"),
+    });
+    syncSelectedIndexAfterCommit(articleId, written.factId!, a.source_id, a.discovered_at, embedText, a.title, queryVec, written.pub);
+    const actualEvidenceVersion = activeEditorialIndex.getFact(written.factId!)?.evidenceVersion ?? predictedEvidenceVersion;
+    if (written.followUp) written.followUp.evidenceVersion = actualEvidenceVersion;
+
+    return {
+      verdict,
+      factId: written.factId!,
+      storyId: written.storyId!,
+      ...(written.pub.retired ? { retired: written.pub.retired } : {}),
+      followUp: written.followUp,
+    };
+  };
+
+  const executeSingle = async (): Promise<Decision> => {
+    // Plane 4 result is computed at most once under `withSelectionArbitrationLock` (never discarded on retry).
+    // Only if a ¥0 `factHasCard` bypass was invalidated by a concurrent version conflict on that fact do we
+    // evaluate Plane 4 against the new `factId` (still at most 1 paid call total).
+    let plane4: {
+      selection: SelectionValue;
+      replaces?: { ids: string[]; title: string };
+      usedFactCardBypass: boolean;
+      factId: number | null;
+    } | null = reader ? null : { selection: NO_SELECTED_COVERAGE, usedFactCardBypass: false, factId: null };
+
+    const ensurePlane4 = async (factId: number | null): Promise<{ selection: SelectionValue; replaces?: { ids: string[]; title: string } }> => {
+      if (!reader) return { selection: NO_SELECTED_COVERAGE };
+      if (!plane4 || (plane4.usedFactCardBypass && factId !== plane4.factId)) {
+        const before = receipts.length;
+        const resolved = await resolvePlane4(reader, factId, queryView, queryVec, a.body_text, receipts);
+        const usedFactCardBypass = receipts.length === before
+          && factId !== null
+          && ((!isIndependentSelectedSource(a.source_id) && resolved.selection.reason === "同一新闻的代表报道候选")
+            || Boolean(independentOfEcho(a.source_id)));
+        plane4 = { ...resolved, usedFactCardBypass, factId };
+        return resolved;
+      }
+      // If `factId` changed on a non-selected drift retry onto a fact that already holds a live,
+      // foldable ordinary selected card, honor the exact `factHasCard` contract at ¥0 without re-calling LLM.
+      // Never apply to author echo accounts (`independentOfEcho`), whose independent-article suppression takes priority.
+      if (factId !== null && factId !== plane4.factId && !isIndependentSelectedSource(a.source_id) && !independentOfEcho(a.source_id)) {
+        if (await factHasCard(factId, articleId)) {
+          plane4 = { selection: { addsValue: true, reason: "同一新闻的代表报道候选" }, usedFactCardBypass: true, factId };
+          return { selection: plane4.selection };
+        }
+      }
+      return { selection: plane4.selection, replaces: plane4.replaces };
+    };
+
+    for (let attempt = 0; attempt <= MAX_CONFLICT_RETRIES; attempt++) {
+      if (attempt === MAX_CONFLICT_RETRIES) {
+        return withEditorialCommitLock(async () => {
+          const match = await matchSingle();
+          const { selection, replaces } = await ensurePlane4(match.factId);
+          return commitSingleLocked({ ...match, selection, replaces });
+        });
+      }
+      const snapshotVersion = activeEditorialIndex.mutationVersion;
+      const match = await matchSingle();
+      const { selection, replaces } = await ensurePlane4(match.factId);
+      const ev: SingleEvaluation = { ...match, selection, replaces };
+      const attemptRes = await withEditorialCommitLock(async () => {
+        const drift = activeEditorialIndex.mutationsSince(snapshotVersion);
+        // If an editor merged/retired our chosen existing target story mid-flight, let commitSingleLocked's
+        // DB row lock fail fast ("Grouping target changed; retry against the current story") rather than
+        // burning a second LLM call inside the same job attempt.
+        if (ev.storyId !== null && !activeEditorialIndex.getStoryCore(ev.storyId)) {
+          return { retry: false as const, decision: await commitSingleLocked(ev) };
+        }
+        if (drift.overflow || (drift.hadReset && ev.storyId === null)) return { retry: true as const };
+
+        // Complete-link compatibility recheck whenever our chosen fact gained new evidence mid-flight
+        // (either via in-process commit drift or via DB sync/reloadDirty reset).
+        if (ev.factId !== null) {
+          const updatedFact = activeEditorialIndex.getFact(ev.factId);
+          if (!updatedFact) return { retry: true as const };
+          if (ev.verdict === "same-fact" && (drift.hadReset || drift.factIds.has(ev.factId))) {
+            const compat = completeLinkFactCompatible(sig, updatedFact);
+            const stillCompatible = ev.fromGrayFact
+              ? compat.worstLevel !== "HARD_D" && compat.worstLevel !== "HARD_M" && withinFactSpan(sig, updatedFact)
+              : compat.ok;
+            if (!stillCompatible) {
+              blockedFactIds.add(ev.factId);
+              return { retry: true as const };
+            }
+          }
+        }
+
+        // Reconcile any newly committed facts against `sig` in RAM (<0.05ms) before committing.
+        // For `reader !== null`, `withSelectionArbitrationLock` ensures any drifted fact came from a
+        // non-selected report, so attaching never alters or overturns `ev.selection`.
+        if (ev.factId === null && drift.factIds.size > 0) {
+          const newFacts = [...drift.factIds]
+            .filter((id) => !blockedFactIds.has(id))
+            .map((id) => activeEditorialIndex.getFact(id))
+            .filter((f): f is IndexedFact => !!f);
+          if (newFacts.length > 0) {
+            const deltaFact = evaluateFactAttach(sig, queryVec, newFacts);
+            if (deltaFact.kind === "AUTO_MERGE" && deltaFact.mergeFactIds.length > 0) {
+              const byId = new Map(newFacts.map((f) => [f.factId, f]));
+              const targets = deltaFact.mergeFactIds
+                .map((id) => byId.get(id))
+                .filter((f): f is IndexedFact => !!f)
+                .sort((x, y) => Number(y.selected) - Number(x.selected) || x.factId - y.factId);
+              const primary = targets[0]!;
+              ev.factId = primary.factId;
+              ev.storyId = primary.storyId;
+              ev.verdict = "same-fact";
+              // Reconcile same-fact independent/echo mutual exclusion at ¥0 when fast-attaching onto a drifted fact.
+              if (reader) {
+                const echoIndep = independentOfEcho(a.source_id);
+                if (echoIndep) {
+                  const [sameFactArticle] = await factCards(articleId, primary.factId, [echoIndep]);
+                  if (sameFactArticle) {
+                    ev.selection = { addsValue: false, reason: alreadyOnCard(sameFactArticle.title) };
+                    ev.replaces = undefined;
+                  }
+                } else if (isIndependentSelectedSource(a.source_id) && ev.selection.addsValue) {
+                  const echoes = echoesOfIndependent(a.source_id);
+                  if (echoes.length) {
+                    const sameFactEchoes = await factCards(articleId, primary.factId, echoes);
+                    if (sameFactEchoes.length) {
+                      const merged = new Set([...(ev.replaces?.ids ?? []), ...sameFactEchoes.map((e) => e.article_id)]);
+                      ev.replaces = { ids: [...merged], title: reader.view.title };
+                    }
+                  }
+                }
+              }
+            } else if (deltaFact.kind === "GRAY_FACT") {
+              return { retry: true as const };
+            } else if (!isRollingUrl(a.url) || a.x_post?.replyTo || quotedTweetId(a.x_post)) {
+              const lateRelated = await relatedPosts(a);
+              if (lateRelated.sameUrl || lateRelated.referenced.some((r) => drift.factIds.has(Number(r.fact_id)))) {
+                return { retry: true as const };
+              }
+            }
+          }
+        }
+
+        if (ev.factId === null && ev.storyId === null && drift.storyIds.size > 0) {
+          const newCores = [...drift.storyIds]
+            .map((id) => activeEditorialIndex.getStoryCore(id))
+            .filter((c): c is IndexedFact => !!c);
+          if (newCores.length > 0) {
+            const deltaStory = evaluateStoryAttach(sig, queryVec, newCores);
+            if (deltaStory.kind === "ATTACH_STORY" && deltaStory.storyId !== undefined) {
+              ev.storyId = deltaStory.storyId;
+              ev.verdict = "new-fact-in-story";
+              if (deltaStory.coreFactId !== undefined) {
+                ev.decisionCandidates.push({ id: deltaStory.coreFactId, score: 1, relation: "SAME_STORY", confidence: 1 });
+              }
+            } else if (deltaStory.kind === "GRAY_STORY") {
+              return { retry: true as const };
+            }
+          }
+        }
+
+        return { retry: false as const, decision: await commitSingleLocked(ev) };
+      });
+      if (!attemptRes.retry) return attemptRes.decision;
     }
+    throw new Error("unreachable");
+  };
+
+  const result = reader ? await withSelectionArbitrationLock(executeSingle) : await executeSingle();
+
+  if (result.storyId !== undefined) {
+    const redirected = await redirectEmptiedStories(articleId, result.storyId);
+    if (redirected.length) result.redirected = redirected;
   }
+
   return result;
-}
-
-/** How far back discussion posts that found no story get another look when a new fact appears. */
-const REMATCH_HOURS = 6;
-/** How long a discussion post waits for the post it replies to or quotes (48 hours). */
-const WAIT_HOURS = 48;
-
-/** Discussion posts not yet attached to any story (a post a person placed or detached is left alone). */
-const unattachedSignal = sql`
-  s.participation_mode = 'hot_signal' AND a.processing_state = 'skipped'
-  AND (NOT a.backfill OR a.discovered_at - a.published_at <= make_interval(secs => ${STALE_ON_DISCOVERY_MS / 1000}))
-  AND NOT EXISTS (SELECT 1 FROM story_signals ss WHERE ss.article_id = a.id)
-  AND NOT EXISTS (SELECT 1 FROM grouping_decisions d WHERE d.article_id = a.id AND d.verdict <> 'signal-unmatched')
-  AND NOT EXISTS (SELECT 1 FROM grouping_overrides o WHERE o.article_id = a.id)`;
-
-/**
- * A reaction often comes before the post it quotes is collected (Dan Shipper's "SONNET 5.5 IS OUT!"
- * a minute before Anthropic's post). When the original joins a fact, the recent unattached posts that
- * reply to or quote it are grouped again; groupSignal then attaches them through the reference.
- */
-async function reclaimWaiting(tweetId: string): Promise<number> {
-  const posts = await sql<{ id: string }[]>`
-    SELECT a.id FROM articles a JOIN sources s ON s.id = a.source_id
-    WHERE a.discovered_at > now() - make_interval(hours => ${WAIT_HOURS}) AND ${unattachedSignal}
-      AND (a.x_post->>'replyTo' = ${tweetId} OR substring(a.x_post->'quoted'->>'url' from '/status/([0-9]+)') = ${tweetId})`;
-  for (const p of posts) await enqueue(QUEUES.group, { articleId: p.id, signalOnly: true }, { singletonKey: p.id, priority: -1 });
-  return posts.length;
-}
-
-/** The text a discussion post is recalled by: its title and the start of its body. */
-const signalText = (a: { title: string; body_text: string | null }) => reportText(a.title, a.body_text?.slice(0, 300) ?? null);
-
-/**
- * Discussion posts often come before the first report (Techmeme, reactions): they found no story
- * then and were left. When a report founds a fact, the recent unattached posts close to it are
- * grouped again; each is judged the usual way, against all candidates.
- */
-async function rematchSignals(articleId: string, queryText: string): Promise<number> {
-  if (!embeddingsAvailable()) return 0;
-  const mine = (await vectorsFor([{ id: articleId, text: queryText }])).get(articleId);
-  if (!mine) return 0;
-  const posts = await sql<{ id: string; title: string; body_text: string | null }[]>`
-    SELECT a.id, a.title, a.body_text FROM articles a JOIN sources s ON s.id = a.source_id
-    WHERE a.discovered_at > now() - make_interval(hours => ${REMATCH_HOURS}) AND ${unattachedSignal}`;
-  const vectors = await vectorsFor(posts.map((p) => ({ id: p.id, text: signalText(p) })));
-  let close = 0;
-  for (const p of posts) {
-    const v = vectors.get(p.id);
-    if (!v || cosine32(mine, v) < SIGNAL_MIN_COSINE) continue;
-    // A post still waiting in the queue keeps that job (same key): it will meet the new fact anyway.
-    await enqueue(QUEUES.group, { articleId: p.id, signalOnly: true }, { singletonKey: p.id, priority: -1 });
-    close += 1;
-  }
-  return close;
-}
-
-/**
- * Discussion evidence (hot_signal sources): the post the item replies to or quotes decides first;
- * otherwise clear candidates are judged, and a nearly identical report attaches without a call.
- */
-async function groupSignal(a: ArticleRow, source: { id: string; signal_group_id: string | null }, observedAt: Date): Promise<GroupResult> {
-  const { referenced } = await relatedPosts(a);
-  if (referenced.length) {
-    const target = referenced[0]!;
-    await recordSignal(sql, target.story_id, a.id, source, "signal", observedAt);
-    await recordDecision(sql, a.id, target.fact_id, target.story_id, "signal-native", [{ id: target.fact_id, score: 1, relation: "SAME_STORY", confidence: 1 }], null);
-    return { verdict: "signal-native", storyId: target.story_id };
-  }
-  if (!embeddingsAvailable()) return { verdict: "signal-unmatched" };
-  const recalled = await recallFacts(a.id, signalText(a), SIGNAL_MIN_COSINE, SIGNAL_TOP_FACTS);
-  if (recalled.length === 0) {
-    // Recorded, so a post that found nothing is told apart from one never decided.
-    await recordDecision(sql, a.id, null, null, "signal-unmatched", [], null);
-    return { verdict: "signal-unmatched" };
-  }
-  const top = recalled[0]!;
-  const asCandidates = (verdicts?: Map<number, Verdict>): DecisionCandidate[] =>
-    recalled.map((r) => ({ id: r.factId, score: Math.round(r.score * 1000) / 1000, relation: verdicts?.get(r.factId)?.relation, confidence: verdicts?.get(r.factId)?.confidence }));
-  if (top.score >= SIGNAL_AUTO_COSINE) {
-    await recordSignal(sql, top.storyId, a.id, source, "signal", observedAt);
-    await recordDecision(sql, a.id, top.factId, top.storyId, "signal", asCandidates(), null);
-    return { verdict: "signal", storyId: top.storyId };
-  }
-  const cands = await candidateViews(recalled);
-  if (cands.length === 0) return { verdict: "signal-unmatched" };
-  const query: ReportView = { title: a.title, source: a.source_name, firstParty: false, at: observedAt, summary: a.body_text?.slice(0, 300) ?? null };
-  const { verdicts, receiptId } = await judgeSignal(a.id, query, cands);
-  const target = signalTarget(cands, verdicts);
-  if (target) await recordSignal(sql, target.storyId, a.id, source, "signal", observedAt);
-  await recordDecision(sql, a.id, target?.factId ?? null, target?.storyId ?? null, target ? "signal" : "signal-unmatched", asCandidates(verdicts), receiptId);
-  await completeReceipt(sql, receiptId);
-  return target ? { verdict: "signal", storyId: target.storyId } : { verdict: "signal-unmatched" };
 }
